@@ -17503,6 +17503,14 @@ export class OutlineEditor {
             let completed = false;
             try {
                 if (!sourceEndpoint) return;
+                // Closing starts from the model, which lacks what moved since
+                // the last throttled save.
+                const drawing = this.getCurrentDrawingModel();
+                if (currentDrawingData && drawing)
+                    this.syncWorkingDrawingDataToModel(
+                        currentDrawingData,
+                        drawing
+                    );
                 // Don't end the drag transaction — reuse it so
                 // drag + close appear as a single undo entry.
                 this._hasMoved = false;
