@@ -6,7 +6,12 @@ import {
     transformPointWithAffine
 } from '../glyph-path-geometry';
 import { getPathFillOpacity } from '../path-fill-opacity-pref';
-import { getRustDocBackend, getRustDocHandle } from '../rust-doc-store';
+import {
+    getRustDocGlyphRevision,
+    getRustDocHandle,
+    getRustDocMetaRevision,
+    getRustDocRevision
+} from '../rust-doc-store';
 import APP_SETTINGS from '../settings';
 import type { GlyphDrawing } from './composition-planner';
 import { ccmpDecomposition } from './ccmp-shells';
@@ -30,6 +35,7 @@ function setBoundedDrawing(name: string, drawing: GlyphDrawing): void {
         const oldest = drawings.keys().next().value;
         if (oldest === undefined) break;
         drawings.delete(oldest);
+        revisionCache?.glyphs.delete(oldest);
     }
 }
 
@@ -68,14 +74,25 @@ type GlyphPlaceholderStatus = {
     components: PlaceholderComponentRef[];
     codepoint: number | null;
     needsPlaceholder: boolean;
+    /** Whether the font’s features decided `needsPlaceholder`. */
+    readsFeatures: boolean;
+};
+
+type CachedGlyphPlaceholderStatus = {
+    status: GlyphPlaceholderStatus;
+    /** 0 when the document has no such glyph. */
+    glyphRevision: number;
+    /** The document revision at which the status was last known to hold. */
+    docRevision: number;
 };
 
 type PlaceholderRevisionCache = {
     docHandle: number;
     docRevision: number;
+    metaRevision: number;
     stationId: string;
     ccmpDecomp: Map<string, string[]> | null;
-    glyphs: Map<string, GlyphPlaceholderStatus>;
+    glyphs: Map<string, CachedGlyphPlaceholderStatus>;
 };
 
 let revisionCache: PlaceholderRevisionCache | null = null;
@@ -93,8 +110,9 @@ function currentSelectedStationId(): string {
 }
 
 /**
- * Revision-scoped cache for Rust-doc-backed fonts. Invalidates automatically
- * whenever the Rust document handle, revision, or selected station changes.
+ * Cache for Rust-doc-backed fonts. A status holds until its glyph is written
+ * to, or for one that read the features, until the font’s metadata is. A new
+ * document handle or selected station drops them all.
  * Returns null for non-Rust mock models (e.g. Jest unit tests) so in-place
  * mock mutations are always observed immediately.
  */
@@ -109,27 +127,35 @@ function getPlaceholderRevisionCache(): PlaceholderRevisionCache | null {
     if (docHandle === null) {
         return null;
     }
-    let docRevision: number | null = null;
-    try {
-        docRevision = getRustDocBackend().doc_revision(docHandle);
-    } catch {
-        return null;
-    }
-    if (docRevision === null) {
+    const docRevision = getRustDocRevision(docHandle);
+    if (docRevision === 0) {
         return null;
     }
     const stationId = currentSelectedStationId();
     if (
         revisionCache &&
         revisionCache.docHandle === docHandle &&
-        revisionCache.docRevision === docRevision &&
         revisionCache.stationId === stationId
     ) {
+        if (revisionCache.docRevision !== docRevision) {
+            revisionCache.docRevision = docRevision;
+            const metaRevision = getRustDocMetaRevision(docHandle);
+            if (revisionCache.metaRevision !== metaRevision) {
+                revisionCache.metaRevision = metaRevision;
+                revisionCache.ccmpDecomp = null;
+                for (const [name, { status }] of revisionCache.glyphs) {
+                    if (status.readsFeatures) {
+                        revisionCache.glyphs.delete(name);
+                    }
+                }
+            }
+        }
         return revisionCache;
     }
     revisionCache = {
         docHandle,
         docRevision,
+        metaRevision: getRustDocMetaRevision(docHandle),
         stationId,
         ccmpDecomp: null,
         glyphs: new Map()
@@ -168,21 +194,38 @@ function getGlyphPlaceholderStatus(
     cache: PlaceholderRevisionCache
 ): GlyphPlaceholderStatus {
     const cached = cache.glyphs.get(name);
-    if (cached) {
-        return cached;
+    if (cached?.docRevision === cache.docRevision) {
+        return cached.status;
     }
+    const glyphRevision = getRustDocGlyphRevision(cache.docHandle, name);
+    if (glyphRevision !== 0 && cached?.glyphRevision === glyphRevision) {
+        cached.docRevision = cache.docRevision;
+        return cached.status;
+    }
+    const status = readGlyphPlaceholderStatus(name, cache);
+    cache.glyphs.set(name, {
+        status,
+        glyphRevision,
+        docRevision: cache.docRevision
+    });
+    return status;
+}
+
+function readGlyphPlaceholderStatus(
+    name: string,
+    cache: PlaceholderRevisionCache
+): GlyphPlaceholderStatus {
     const glyph = fontModel()?.findGlyph?.(name);
     if (!glyph) {
-        const missing: GlyphPlaceholderStatus = {
+        return {
             exists: false,
             hasPathInk: false,
             isComposed: false,
             components: [],
             codepoint: null,
-            needsPlaceholder: false
+            needsPlaceholder: false,
+            readsFeatures: false
         };
-        cache.glyphs.set(name, missing);
-        return missing;
     }
     const layers = glyph.drawings || [];
     let activeDrawing: FontDrawing | null = null;
@@ -201,16 +244,15 @@ function getGlyphPlaceholderStatus(
     }
     const hasPathInk = drawingHasPathNodes(activeDrawing);
     if (hasPathInk) {
-        const inked: GlyphPlaceholderStatus = {
+        return {
             exists: true,
             hasPathInk: true,
             isComposed: true,
             components: [],
             codepoint: null,
-            needsPlaceholder: false
+            needsPlaceholder: false,
+            readsFeatures: false
         };
-        cache.glyphs.set(name, inked);
-        return inked;
     }
     const components: PlaceholderComponentRef[] = (
         activeDrawing?.components || []
@@ -229,10 +271,10 @@ function getGlyphPlaceholderStatus(
     );
     const cp = glyph.codepoints?.[0];
     const codepoint = typeof cp === 'number' ? cp : null;
-    const ccmpParts =
-        !isComposed && !drawings.get(name)?.paths?.length
-            ? getCachedCcmpDecomposition(cache).get(name)
-            : undefined;
+    const readsFeatures = !isComposed && !drawings.get(name)?.paths?.length;
+    const ccmpParts = readsFeatures
+        ? getCachedCcmpDecomposition(cache).get(name)
+        : undefined;
     const hasCcmpParts = Boolean(ccmpParts && ccmpParts.length > 1);
     const needsPlaceholder =
         components.length > 0 ||
@@ -240,16 +282,15 @@ function getGlyphPlaceholderStatus(
         (!isComposed &&
             (Boolean(drawings.get(name)?.paths?.length) ||
                 (codepoint !== null && isDrawableCodepoint(codepoint))));
-    const status: GlyphPlaceholderStatus = {
+    return {
         exists: true,
         hasPathInk: false,
         isComposed,
         components,
         codepoint,
-        needsPlaceholder
+        needsPlaceholder,
+        readsFeatures
     };
-    cache.glyphs.set(name, status);
-    return status;
 }
 
 /**
