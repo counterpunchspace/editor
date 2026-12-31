@@ -290,7 +290,11 @@ test('kerning, its undo and its redo reach the right station on screen', () => {
 test('a write that fails half way is taken out again', () => {
     const main = openWindow('main');
     commitDrawing(main, (json) => {
+        // These are written together, the others one by one.
         for (const entry of shape(json, 'q').nodes) entry.x += 7;
+        json.width += 7;
+        json.anchors[0].x += 7;
+        json.anchors[0].y += 7;
     });
     const before = document(main);
     const log = main.engine.getChangeLog().length;

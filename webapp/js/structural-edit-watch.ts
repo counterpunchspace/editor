@@ -384,6 +384,18 @@ export function touchedShapes(
     });
 }
 
+/** The shapes that `ours` took out of `base`; null if it did anything else. */
+function removedShapes(base: string, ours: string): string[] | null {
+    const before = readShapes(base);
+    const after = readShapes(ours);
+    const left = new Set(after.map(({ id }) => id));
+    const isAllItDid =
+        textOf(before.filter(({ id }) => left.has(id))) === textOf(after);
+    return isAllItDid
+        ? before.flatMap(({ id }) => (left.has(id) ? [] : [id]))
+        : null;
+}
+
 /**
  * The outline `structure` describes, with the positions and shape data the
  * document holds: a structural edit adds to those and never removes any.
@@ -1393,6 +1405,11 @@ export class StructuralEditWatch {
         const base = this._history.get(documentId, common);
         if (sameStructure(own, base))
             return { lost, common, outcome: 'nothing-changed' };
+        if (
+            base === undefined &&
+            this._isRemovalInEffect(documentId, doc, drawingId, lost, common)
+        )
+            return { lost, common, outcome: 'already-removed' };
         const shapes =
             outlines.get(itemKey(edit.item)) ??
             (own === undefined
@@ -1431,6 +1448,48 @@ export class StructuralEditWatch {
                 geometry: geometry.get(itemKey(edit.item)) ?? null
             })
         };
+    }
+
+    /**
+     * Whether all this user did in what was lost was to remove shapes that
+     * came with it, and they are gone. It tells where the structure that both
+     * edits were made from isn’t known, because this window was away while
+     * it was replaced.
+     */
+    private _isRemovalInEffect(
+        documentId: string,
+        doc: Y.Doc,
+        drawingId: string,
+        lost: readonly YjsItemRange[],
+        common: YjsItemId | null
+    ): boolean {
+        const current = readStructure(doc, drawingId);
+        if (current === undefined || !common) return false;
+        const removed: string[] = [];
+        for (const { item, base } of this._edits.get(documentId) ?? []) {
+            if (!itemInRanges(item, lost)) continue;
+            const before = this._history.get(documentId, base);
+            const after = this._history.get(documentId, item);
+            if (before === undefined || after === undefined) return false;
+            const shapes = removedShapes(before, after);
+            if (!shapes) return false;
+            removed.push(...shapes);
+        }
+        const left = new Set(readShapes(current).map(({ id }) => id));
+        if (removed.some((id) => left.has(id))) return false;
+        // One that was there before both edits comes back when the other
+        // person undoes theirs.
+        const seen = doc.commitsSeenByWriter(common);
+        const data = drawingMap(doc, drawingId)?.get('shapeDataById') as
+            Y.Map<unknown> | undefined;
+        if (!seen.size || !data) return false;
+        return data.itemIds(removed).every((item) => {
+            if (!item) return false;
+            const [client, clock] = item;
+            // What the font was opened with came in no commit.
+            const isOfCommit = doc.commitsSeenByWriter(item).has(client);
+            return isOfCommit && clock > (seen.get(client) ?? -1);
+        });
     }
 
     private _drawingGone(

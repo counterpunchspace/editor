@@ -1119,6 +1119,40 @@ class Sequence {
             const base = this.written.get(keyOf(common));
             if (base)
                 expect(content(own.structure)).toBe(content(base.structure));
+        } else if (reason === 'already-removed') {
+            const doc = window.patchSyncEngine._docForId(GLYPH);
+            const current = doc
+                .structureEntries()
+                .find((entry) => entry.drawing === drawing);
+            const shapesOf = (key) =>
+                JSON.parse(this.written.get(key).structure).shapes;
+            const now = shapesOf(keyOf(current.item)).map(({ id }) => id);
+            const removals = [...this.ancestry(own.item)].filter((key) => {
+                const entry = this.written.get(key);
+                if (!entry) return false;
+                // Its author has been told of it already, by another notice.
+                const isTold = this.told.some(
+                    ({ user, lost: before }) =>
+                        user === own.user && inRanges(entry.item, before)
+                );
+                return (
+                    entry.user === own.user &&
+                    !entry.forgotten &&
+                    !isTold &&
+                    inRanges(entry.item, lost)
+                );
+            });
+            expect(removals).toContain(item);
+            for (const key of removals) {
+                const before = shapesOf(keyOf(this.written.get(key).base));
+                const after = shapesOf(key);
+                const left = after.map(({ id }) => id);
+                expect(before.filter(({ id }) => left.includes(id))).toEqual(
+                    after
+                );
+                for (const { id } of before)
+                    if (!left.includes(id)) expect(now).not.toContain(id);
+            }
         } else if (reason === 'seen-by-deleter') {
             // Limit: the room’s state doesn’t tell an edit that came after
             // the deletion from one the deleter had seen. Or they had seen

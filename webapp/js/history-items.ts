@@ -1,14 +1,22 @@
 /**
- * Where a history entry’s node, shape, anchor, guide, station or instance is
- * now. An entry’s path has places in lists (`shapes.1.nodes.3.y`), as they
+ * Where a history entry’s node, shape, pen point, anchor, guide, station or
+ * instance is now. An entry’s path has places in lists (`shapes.1.nodes.3.y`), as they
  * were in the window that made the edit; another person’s edit shifts them.
  * So the entry also keeps the stored id at each place (`itemIds`), and undo
- * and redo look the ids up in the documents as they are.
+ * and redo look the ids up in the documents as they are. A pen point without
+ * an id goes by its key (see pen-point-keys.ts).
  *
  * `HistoryItems` holds the lists and follows a run of writes, so all of a
  * replay can be checked before its first write.
  */
 import { readLiveIndexedPairIds } from './change-bridge-ydoc';
+import { PEN_POINTS_KEY } from './path-stroke';
+import {
+    isKeyOfPlace,
+    isPenPointAt,
+    penPointKeys,
+    penPointsByKey
+} from './pen-point-keys';
 import * as Y from './rust-yrs';
 import { isRecord } from './type-guards';
 
@@ -76,7 +84,8 @@ function listAt(path: EntryPath, at: number): 'font' | 'drawing' | null {
         return at === 1 || (at === 3 && path[2] === 'guides') ? 'font' : null;
     if (path[0] !== 'glyphs' || path[2] !== 'layers') return null;
     return (at === 5 && isDrawingList(path[4])) ||
-        (at === 7 && path[4] === 'shapes' && path[6] === 'nodes')
+        (at === 7 && path[4] === 'shapes' && path[6] === 'nodes') ||
+        isPenPointAt(path, at)
         ? 'drawing'
         : null;
 }
@@ -109,14 +118,56 @@ export function valueInFont(
     return value;
 }
 
-/** The stored ids at the places of `path`, which starts in a drawing’s list. */
+/** The stored ids at the places of `path`, in `list`, a list of a drawing. */
 export function itemIdsIn(list: unknown, path: EntryPath): ItemIds {
-    const [place, key, nodePlace] = path;
-    const item = typeof place === 'number' ? items(list)[place] : null;
-    const ids = typeof place === 'number' ? [idOf(item)] : [];
-    if (key === 'nodes' && typeof nodePlace === 'number')
-        ids.push(isRecord(item) ? idOf(items(item.nodes)[nodePlace]) : null);
+    const ids: ItemIds = [];
+    let value = list;
+    for (let at = 5; at < path.length; at += 1) {
+        const segment = path[at];
+        const held = valueIn(value, segment);
+        if (typeof segment === 'number' && listAt(path, at))
+            ids.push(
+                isPenPointAt(path, at) && Array.isArray(value)
+                    ? penPointKeys(value)[segment]
+                    : idOf(held)
+            );
+        value = held;
+    }
     return ids;
+}
+
+const valueIn = (value: unknown, key: string | number): unknown =>
+    Array.isArray(value)
+        ? value[Number(key)]
+        : isRecord(value)
+          ? value[key]
+          : undefined;
+
+/** `value` after a write below it; what isn’t written is shared. */
+function writtenIn(
+    value: unknown,
+    [key, ...rest]: EntryPath,
+    write: ItemWrite,
+    written: unknown
+): unknown {
+    if (key === undefined) return write === 'delete' ? undefined : written;
+    if (Array.isArray(value)) {
+        const list: unknown[] = [...value];
+        const place = Number(key);
+        if (rest.length)
+            list[place] = writtenIn(list[place], rest, write, written);
+        else
+            list.splice(
+                place,
+                write === 'insert' ? 0 : 1,
+                ...(write === 'delete' ? [] : [written])
+            );
+        return list;
+    }
+    return {
+        ...(isRecord(value) ? value : {}),
+        [key]: writtenIn(valueIn(value, key), rest, write, written)
+    };
 }
 
 /** What tells two states of a list apart; null when a side doesn’t say. */
@@ -181,9 +232,45 @@ export function storedShapes(drawing: unknown): StoredShapes {
     };
 }
 
+/** Where two states of a list of pen points differ, by key. */
+function changedPenPoints(
+    before: unknown[],
+    after: unknown[]
+): string[][] | null {
+    const [were, are] = [before, after].map(penPointsByKey);
+    if (!were || !are) return null;
+    const gone = [...were.keys()].filter((key) => !are.has(key));
+    const added = [...are.keys()].filter((key) => !were.has(key));
+    // One that moved along its segment can now have another one’s key.
+    if (gone.length && added.some(isKeyOfPlace)) return [[]];
+    return [
+        ...[...gone, ...added].map((key) => [key]),
+        ...[...were].flatMap(([key, point]) =>
+            are.has(key)
+                ? changedLeaves(point, are.get(key)).map((rest) => [
+                      key,
+                      ...rest
+                  ])
+                : []
+        )
+    ];
+}
+
 /** Where two stored values differ, down to the single value. */
-function changedLeaves(before: unknown, after: unknown): string[][] {
+function changedLeaves(
+    before: unknown,
+    after: unknown,
+    name?: string
+): string[][] {
     if (before === after) return [];
+    if (
+        name === PEN_POINTS_KEY &&
+        Array.isArray(before) &&
+        Array.isArray(after)
+    ) {
+        const changed = changedPenPoints(before, after);
+        if (changed) return changed;
+    }
     const isList = Array.isArray(before) && Array.isArray(after);
     if (isList ? before.length !== after.length : !isRecord(before))
         return [[]];
@@ -192,7 +279,10 @@ function changedLeaves(before: unknown, after: unknown): string[][] {
         (value) => new Map(Object.entries(value as object))
     );
     return [...new Set([...was.keys(), ...is.keys()])].flatMap((key) =>
-        changedLeaves(was.get(key), is.get(key)).map((rest) => [key, ...rest])
+        changedLeaves(was.get(key), is.get(key), key).map((rest) => [
+            key,
+            ...rest
+        ])
     );
 }
 
@@ -276,6 +366,10 @@ export class HistoryItems {
     /** Drawings of a glyph that was written whole; null once it is deleted. */
     private readonly glyphs = new Map<string, ListItem[] | null>();
     private readonly fontLists = new Map<string, ListItem[]>();
+    /** What the documents hold as a shape’s or node’s `format_specific`. */
+    private readonly storedData = new WeakMap<ListItem, unknown>();
+    /** Lists of pen points, as items whose id is the key. */
+    private readonly penPointItems = new WeakMap<unknown[], ListItem[]>();
 
     constructor(
         private readonly docFor: (documentId: string) => Y.Doc | null,
@@ -345,9 +439,50 @@ export class HistoryItems {
         }
         if (!isDrawingList(name)) return null;
         const list = this.drawingList(documentId, String(path[3]), name);
-        return list && path.length > 6
-            ? items(list[Number(path[5])]?.nodes)
-            : list;
+        if (!list || path.length < 7) return list;
+        return isPenPointAt([...path, 0], path.length)
+            ? this.penPoints(documentId, path)
+            : items(list[Number(path[5])]?.nodes);
+    }
+
+    /** The pen points at `path`, of a contour or of a node. */
+    private penPoints(documentId: string, path: EntryPath): ListItem[] | null {
+        const at = dataAt(path);
+        const points = path
+            .slice(at + 1)
+            .reduce(valueIn, this.itemData(documentId, path.slice(0, at)));
+        if (!Array.isArray(points)) return null;
+        let list = this.penPointItems.get(points);
+        if (!list) {
+            list = penPointKeys(points).map((id) => ({ id }));
+            this.penPointItems.set(points, list);
+        }
+        return list;
+    }
+
+    /** The `format_specific` of the shape or node at `path`. */
+    private itemData(documentId: string, path: EntryPath): unknown {
+        const drawingId = String(path[3]);
+        const shape = this.drawingList(documentId, drawingId, 'shapes')?.[
+            Number(path[5])
+        ];
+        const item =
+            path.length > 6 ? items(shape?.nodes)[Number(path[7])] : shape;
+        if (!shape || !item) return undefined;
+        if ('format_specific' in item) return item.format_specific;
+        if (!this.storedData.has(item)) {
+            const drawing = this.stored(documentId, drawingId);
+            const data = mapAt(
+                mapAt(drawing, 'shapeDataById'),
+                String(shape.id)
+            );
+            const held =
+                item === shape
+                    ? mapAt(data, 'format_specific')
+                    : mapAt(mapAt(data, NODE_DATA_KEY), String(item.id));
+            this.storedData.set(item, held?.toJSON());
+        }
+        return this.storedData.get(item);
     }
 
     private stationGuides(stationId: string | null): ListItem[] {
@@ -550,12 +685,27 @@ export class HistoryItems {
         const name = path[4];
         if (!drawing || !isDrawingList(name)) return;
         const list = this.drawingList(documentId, drawingId, name) ?? [];
-        this.drawings.set(key, {
-            ...drawing,
-            [name]: writtenAt(list, path.slice(5), write, value)
-        });
+        const at = dataAt(path);
+        const written =
+            name === 'shapes' && path[at] === 'format_specific'
+                ? writtenAt(
+                      list,
+                      path.slice(5, at + 1),
+                      'set',
+                      writtenIn(
+                          this.itemData(documentId, path.slice(0, at)),
+                          path.slice(at + 1),
+                          write,
+                          value
+                      )
+                  )
+                : writtenAt(list, path.slice(5), write, value);
+        this.drawings.set(key, { ...drawing, [name]: written });
     }
 }
+
+/** Where a path in a shape has the shape’s, or its node’s, own fields. */
+const dataAt = (path: EntryPath): number => (path[6] === 'nodes' ? 8 : 6);
 
 /** The lists a write of a drawing names; the others stay. */
 const writtenLists = (drawing: ListItem): DrawingLists =>
@@ -606,7 +756,8 @@ function writtenAt(
             ...item,
             [field]: writtenAt(items(item[field]), path.slice(2), write, value)
         });
-    return path.length === 2 && (field in item || field === 'id')
+    return path.length === 2 &&
+        (field in item || field === 'id' || field === 'format_specific')
         ? spliced(list, place, 'set', { ...item, [field]: value })
         : list;
 }

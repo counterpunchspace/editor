@@ -200,7 +200,6 @@ describe.each(Object.keys(VALUES))('both change one %s', (name) => {
     });
 });
 
-/** A stroke’s pen points have ids, but history names them by their place. */
 describe('a value of a stroke’s pen point', () => {
     const PEN = 'com.counterpunch.pen';
     const setPenPoint = (win, place, key, value) =>
@@ -258,6 +257,154 @@ describe('a value of a stroke’s pen point', () => {
         deliver(other, main);
         expectRefused(main);
         expect(penPoint(main, 1).tensionIn).toBe(0.8);
+    });
+});
+
+/** A pen stroke’s points have ids; those of a node go by where they are. */
+const PEN_KEY = 'com.counterpunch.pen';
+const USER_DATA_KEY = 'com.schriftgestalt.Glyphs.userData';
+const PEN_POINTS = {
+    'a pen stroke': {
+        hold: (contour, penPoints) => {
+            contour.format_specific = {
+                [PEN_KEY]: { defaultWidth: 40, penPoints }
+            };
+        },
+        read: (contour) => contour.format_specific[PEN_KEY].penPoints,
+        point: (id, t, width) => ({ id, t, width })
+    },
+    'a node': {
+        hold: (contour, penPoints) => {
+            contour.nodes[1].format_specific = {
+                [USER_DATA_KEY]: { penPoints }
+            };
+        },
+        read: (contour) =>
+            contour.nodes[1].format_specific[USER_DATA_KEY].penPoints,
+        point: (_id, t, width) => ({ t, width })
+    }
+};
+
+describe.each(Object.keys(PEN_POINTS))('the pen points of %s', (kind) => {
+    const { hold, read, point } = PEN_POINTS[kind];
+    const penPoints = (win) => read(contourQ(stored(win)));
+    const change = (win, what) =>
+        commitDrawing(win, (json) => what(read(contourQ(json))));
+    const widths = (win) => penPoints(win).map(({ width }) => width);
+
+    function openPen(linkedClient, otherClient) {
+        const windows = openThree(linkedClient, otherClient);
+        const { main, linked, other } = windows;
+        commitDrawing(main, (json) =>
+            hold(contourQ(json), [
+                point('a', 0.2, 10),
+                point('b', 0.6, 20),
+                point('c', 1, 30)
+            ])
+        );
+        const packets = main.out.splice(0);
+        receive(linked, packets, FROM_MAIN);
+        receive(other, packets);
+        return windows;
+    }
+    const insertFirst = (win) =>
+        change(win, (list) => list.unshift(point('new', 0.1, 70)));
+    const setWidth = (win) =>
+        change(win, (list) => {
+            list[1].width = 25;
+        });
+
+    describe.each([
+        [900, 100],
+        [100, 900]
+    ])('client ids %i and %i', (linkedClient, otherClient) => {
+        test('undo and redo find theirs after a collaborator’s insertion', () => {
+            const { linked, other } = openPen(linkedClient, otherClient);
+            setWidth(linked);
+            deliver(linked, other);
+            insertFirst(other);
+            deliver(other, linked);
+            expect(replay(linked)).not.toBeNull();
+            expect(widths(linked)).toEqual([70, 10, 20, 30]);
+            expect(replay(linked, 'redo')).not.toBeNull();
+            expect(widths(linked)).toEqual([70, 10, 25, 30]);
+            deliver(linked, other);
+            expect(penPoints(other)).toEqual(penPoints(linked));
+        });
+
+        test('and after a simultaneous one, in either window', () => {
+            const { main, linked, other } = openPen(linkedClient, otherClient);
+            insertFirst(other);
+            const theirs = deliver(other, main);
+            setWidth(linked);
+            deliver(linked, main, FROM_LINKED);
+            // The linked window undoes before it hears of the insertion.
+            expect(replay(linked)).not.toBeNull();
+            deliver(linked, main, FROM_LINKED);
+            receive(linked, theirs);
+            for (const win of [main, linked])
+                expect(widths(win)).toEqual([70, 10, 20, 30]);
+            expect(replay(main, 'redo')).not.toBeNull();
+            expect(widths(main)).toEqual([70, 10, 25, 30]);
+            deliver(main, linked, FROM_MAIN);
+            expect(replay(linked)).not.toBeNull();
+            expect(widths(linked)).toEqual([70, 10, 20, 30]);
+        });
+    });
+
+    test('a point moved along the segment moves back', () => {
+        const { linked, other } = openPen();
+        change(linked, (list) => {
+            list[1].t = 0.7;
+            list[1].width = 25;
+        });
+        deliver(linked, other);
+        insertFirst(other);
+        deliver(other, linked);
+        expect(replay(linked)).not.toBeNull();
+        expect(penPoints(linked)[2]).toEqual(point('b', 0.6, 20));
+        expect(replay(linked, 'redo')).not.toBeNull();
+        expect(penPoints(linked)[2]).toEqual(point('b', 0.7, 25));
+        expect(widths(linked)).toEqual([70, 10, 25, 30]);
+    });
+
+    test.each([
+        ['removed it', (list) => list.splice(1, 1)],
+        [
+            'removed it and put another there',
+            (list) => list.splice(1, 1, point('other', 0.6, 99))
+        ],
+        [
+            'changed the same value',
+            (list) => {
+                list[1].width = 26;
+            }
+        ]
+    ])('undo is refused when a collaborator %s', (_what, theirs) => {
+        const { linked, other } = openPen();
+        setWidth(linked);
+        deliver(linked, other);
+        change(other, theirs);
+        deliver(other, linked);
+        expectRefused(linked);
+    });
+
+    test('undo of an insertion leaves a collaborator’s alone', () => {
+        const { linked, other } = openPen();
+        insertFirst(linked);
+        deliver(linked, other);
+        change(other, (list) => list.push(point('theirs', 0.9, 90)));
+        deliver(other, linked);
+        expectRefused(linked);
+    });
+
+    test('each of several new pen points is stored as it is', () => {
+        const { main } = openPen();
+        const others = [point('x', 0.6, 1), point('y', 0.2, 2)];
+        change(main, (list) => list.splice(0, 2, ...others));
+        expect(penPoints(main).slice(0, 2)).toEqual(others);
+        expect(replay(main)).not.toBeNull();
+        expect(widths(main)).toEqual([10, 20, 30]);
     });
 });
 
@@ -1137,5 +1284,283 @@ describe('a glyph’s part of a step waits in main while a collaborator edits th
         meet(all);
         expect(widths(all.main)).toEqual([777, 600]);
         expectRefused(all.main);
+    });
+});
+
+/** One step of a script renames “A” to “AA” and moves its point q1. */
+describe.each(['before', 'after'])(
+    'a step that moves a point %s it renames the glyph',
+    (order) => {
+        const glyphOf = (win) =>
+            document(win).glyphs.find(({ id }) => id === 'id-A');
+        const state = (win) => {
+            const { name, layers } = glyphOf(win);
+            const nodesOfQ = contourQ(layers[0]).nodes;
+            return [name, nodesOfQ.find(({ id }) => id === 'q1').x];
+        };
+        const setX = (win, x) => {
+            const { name } = glyphOf(win);
+            const target = drawingOf(win, 'M1', name);
+            path(target, 'q').nodes[1].x = x;
+        };
+        function transact(win, change) {
+            use(win);
+            win.engine.beginTransaction('step', null, {
+                compileChangeSource: 'keyboard-outline',
+                compileEditType: null
+            });
+            change();
+            win.engine.endTransaction();
+        }
+        const renameAndMove = (win) =>
+            transact(win, () => {
+                if (order === 'before') setX(win, 470);
+                win.model.renameGlyphs(new Map([['A', 'AA']]));
+                if (order === 'after') {
+                    path(drawingOf(win, 'M1', 'AA'), 'q').nodes[1].x = 470;
+                }
+            });
+        // Such a step belongs to the font’s undo.
+        const replayFont = (win, action) => {
+            use(win);
+            return win.engine[action]();
+        };
+
+        test.each([
+            ['loses', 100, 900, 900],
+            ['wins', 900, 100, 470]
+        ])(
+            'and %s against a collaborator’s simultaneous move',
+            (_what, linkedClient, otherClient, x) => {
+                const { main, linked, other } = openThree(
+                    linkedClient,
+                    otherClient
+                );
+                transact(other, () => setX(other, 900));
+                deliver(other, main);
+                renameAndMove(linked);
+                deliver(linked, main, FROM_LINKED);
+                expect(state(main)).toEqual(['AA', x]);
+                expect(replayFont(main, 'undo')).not.toBeNull();
+                expect(state(main)).toEqual(['A', 900]);
+                expect(replayFont(main, 'redo')).not.toBeNull();
+                expect(state(main)).toEqual(['AA', x]);
+                expect(main.problems).toEqual([]);
+            }
+        );
+
+        test.each(['undo', 'redo'])(
+            '%s that met a collaborator’s move is final',
+            (action) => {
+                const { main, linked, other } = openThree();
+                renameAndMove(linked);
+                receive(other, deliver(linked, main, FROM_LINKED));
+                if (action === 'redo') {
+                    replayFont(linked, 'undo');
+                    receive(other, deliver(linked, main, FROM_LINKED));
+                }
+                transact(other, () => setX(other, 900));
+                deliver(other, main);
+                expect(replayFont(linked, action)).not.toBeNull();
+                deliver(linked, main, FROM_LINKED);
+                const before = document(main);
+                const back = action === 'undo' ? 'redo' : 'undo';
+                expect(replayFont(main, back)).toBeNull();
+                expect(main.problems).toEqual([BLOCKED]);
+                expect(document(main)).toEqual(before);
+            }
+        );
+    }
+);
+
+test('an edit after a rename meets what a collaborator changed before it', () => {
+    const { main, linked, other } = openThree(100, 900);
+    edit(other, (d) => {
+        path(d, 'q').nodes[1].x = 900;
+    });
+    deliver(other, main);
+    use(linked);
+    linked.model.renameGlyphs(new Map([['A', 'AA']]));
+    const mine = stored(linked, 'M1', 'AA');
+    contourQ(mine).nodes[1].x = 470;
+    commitDrawings(linked, { AA: mine }, 'M1', 'edit');
+    deliver(linked, main, FROM_LINKED);
+    const x = () => contourQ(stored(main, 'M1', 'AA')).nodes[1].x;
+    expect(x()).toBe(900);
+    use(main);
+    expect(main.engine.undo('AA', 'M1')).toBeNull();
+    expect(main.problems).toEqual([BLOCKED]);
+    expect(x()).toBe(900);
+});
+
+describe('an edit that lost to a collaborator’s', () => {
+    const setWidth = (win, width) =>
+        edit(win, (d) => {
+            d.width = width;
+        });
+    /** The linked window’s edits lose; each is delivered to main. */
+    const lose = ({ main, linked, other }) => {
+        const theirs = [901, 902].map((width) => {
+            setWidth(other, width);
+            return deliver(other, main);
+        });
+        for (const width of [333, 334]) {
+            setWidth(linked, width);
+            deliver(linked, main, FROM_LINKED);
+        }
+        return theirs;
+    };
+    const anchorX = (win) => stored(win).anchors[0].x;
+
+    test('is passed by: the edit before it is undone and redone', () => {
+        const windows = openThree(100, 900);
+        const { main, linked, other } = windows;
+        edit(main, (d) => {
+            d.anchors[0].x = 7;
+        });
+        const mine = main.out.splice(0);
+        receive(linked, mine, FROM_MAIN);
+        receive(other, mine);
+        const lost = main.engine.getChangeLog().length;
+        lose(windows);
+        const ids = main.engine
+            .getChangeLog()
+            .slice(lost)
+            .map(({ historyItemId }) => historyItemId);
+        expect(stored(main).width).toBe(902);
+
+        use(main);
+        expect(main.engine.canUndo('A', 'M1')).toBe(true);
+        expect(replay(main)).not.toBeNull();
+        expect(anchorX(main)).toBe(100);
+        expect(stored(main).width).toBe(902);
+        // The user is told of both, once.
+        expect(main.problems).toEqual([BLOCKED, BLOCKED]);
+        expect(main.refusedItems).toEqual([...ids].reverse());
+        expect(replay(main, 'redo')).not.toBeNull();
+        expect(replay(main)).not.toBeNull();
+        expect(anchorX(main)).toBe(100);
+        expect(main.problems).toHaveLength(2);
+
+        // With nothing left to undo, that is said each time.
+        expect(replay(main)).toBeNull();
+        expect(replay(main)).toBeNull();
+        expect(main.problems).toHaveLength(4);
+    });
+
+    test('doesn’t uncover an older edit of the same value', () => {
+        const windows = openThree(100, 900);
+        const { main, linked, other } = windows;
+        setWidth(main, 640);
+        const mine = main.out.splice(0);
+        receive(linked, mine, FROM_MAIN);
+        receive(other, mine);
+        lose(windows);
+        const before = document(main);
+        expect(replay(main)).toBeNull();
+        expect(main.problems).toEqual([BLOCKED, BLOCKED, BLOCKED]);
+        expect(document(main)).toEqual(before);
+    });
+});
+
+describe('the work an undo or a packet takes', () => {
+    const move = (win, delta) =>
+        commitDrawing(win, (json) => {
+            for (const point of contourQ(json).nodes) {
+                point.x += delta;
+                point.y += delta / 4;
+            }
+        });
+
+    test('moved points are written together, and as they would be alone', () => {
+        const { main, other } = openThree(100, 900);
+        const start = stored(main);
+        move(main, 10);
+        move(main, 0.5);
+        deliver(main, other);
+        const moved = stored(main);
+        const write = jest.spyOn(main.engine, '_setRoutedYPath');
+        expect(replay(main)).not.toBeNull();
+        expect(replay(main)).not.toBeNull();
+        expect(stored(main)).toEqual(start);
+        expect(replay(main, 'redo')).not.toBeNull();
+        expect(replay(main, 'redo')).not.toBeNull();
+        expect(stored(main)).toEqual(moved);
+        expect(write).not.toHaveBeenCalled();
+        deliver(main, other);
+        expect(stored(other)).toEqual(moved);
+    });
+
+    test('undo of one coordinate leaves the other as it is', () => {
+        const { main } = openThree();
+        for (const key of ['x', 'y'])
+            commitDrawing(main, (json) => {
+                for (const point of contourQ(json).nodes) point[key] += 7;
+            });
+        expect(replay(main)).not.toBeNull();
+        expect(node(main, 'q2')).toMatchObject({ x: 457, y: 50 });
+        expect(replay(main)).not.toBeNull();
+        expect(node(main, 'q2')).toMatchObject({ x: 450, y: 50 });
+    });
+
+    test('a background drawing is not looked up for every point', () => {
+        const { main, other } = openThree();
+        move(main, 10);
+        deliver(main, other);
+        edit(other, (d) => {
+            d.anchors[0].x = 77;
+        });
+        deliver(other, main);
+        const lookUp = jest.spyOn(main.engine, '_isBackgroundDrawing');
+        expect(replay(main)).not.toBeNull();
+        expect(lookUp).not.toHaveBeenCalled();
+    });
+
+    test('what collaborators touched is gone through once, not per packet', () => {
+        const { main, linked, other } = openThree(900, 100);
+        const touch = (x) => {
+            edit(other, (d) => {
+                d.anchors[0].x = x;
+            });
+            receive(linked, deliver(other, main));
+        };
+        for (let x = 0; x < 20; x += 1) touch(x);
+        let reads = 0;
+        for (const entry of main.engine._collaboratorTouches) {
+            const { segments } = entry;
+            Object.defineProperty(entry, 'segments', {
+                get: () => {
+                    reads += 1;
+                    return segments;
+                }
+            });
+        }
+        const send = () => {
+            edit(linked, (d) => {
+                d.width += 1;
+            });
+            deliver(linked, main, FROM_LINKED);
+        };
+        for (let count = 0; count < 10; count += 1) send();
+        expect(reads).toBeLessThanOrEqual(20);
+
+        // A touch that comes later counts as well.
+        edit(
+            other,
+            (d) => {
+                path(d, 'q').nodes[1].x = 900;
+            },
+            'M2'
+        );
+        deliver(other, main);
+        use(linked);
+        const mine = stored(linked, 'M2');
+        contourQ(mine).nodes[1].x = 1;
+        commitDrawings(linked, { A: mine }, 'M2', 'edit');
+        deliver(linked, main, FROM_LINKED);
+        expect(contourQ(stored(main, 'M2')).nodes[1].x).toBe(1);
+        use(main);
+        expect(main.engine.undo('A', 'M2')).not.toBeNull();
+        expect(contourQ(stored(main, 'M2')).nodes[1].x).toBe(900);
     });
 });

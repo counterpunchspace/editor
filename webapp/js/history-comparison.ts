@@ -6,6 +6,8 @@
  */
 import type { ChangeLogEntry } from './change-log';
 import type { EntryPath, ItemIds } from './history-items';
+import { PEN_POINTS_KEY } from './path-stroke';
+import { isPenPointAt, penPointKeyWith, penPointKeys } from './pen-point-keys';
 import { isRecord } from './type-guards';
 
 /** What is known of each field, by the id of the item that has it. */
@@ -24,8 +26,8 @@ const idOf = ({ id }: Record<string, unknown>): string => String(id);
 /**
  * What the names say has to match the names entries give (`entryFields`):
  * by id for the items of `isStoredList`, which is a drawing’s shapes,
- * anchors or guides, or a shape’s nodes; by place in any other list, such
- * as a stroke’s pen points, whether its items have ids or not.
+ * anchors or guides, or a shape’s nodes; by key for pen points; by place in
+ * any other list, whether its items have ids or not.
  */
 function addFields(
     fields: Fields,
@@ -41,9 +43,13 @@ function addFields(
         if (isStoredList) {
             if (isItemList(value))
                 for (const item of value) addItem(fields, idOf(item), item);
-        } else
+        } else {
+            const keys = name.endsWith(`.${PEN_POINTS_KEY}`)
+                ? penPointKeys(value)
+                : [];
             for (const [at, entry] of value.entries())
-                addFields(fields, `${name}.${at}`, entry);
+                addFields(fields, `${name}.${keys[at] ?? at}`, entry);
+        }
     } else if (isRecord(value)) {
         for (const [key, entry] of Object.entries(value))
             if (key !== 'id') addFields(fields, `${name}.${key}`, entry);
@@ -93,7 +99,10 @@ function entryFields(
     let name = String(path[4]);
     let next = 0;
     for (let at = 5; at < path.length; at += 1) {
-        if (!isItemAt(at)) name += `.${path[at]}`;
+        if (isPenPointAt(path, at)) {
+            const key = ids?.[next++] ?? null;
+            name += `.${penPointKeyWith(path, key, value) ?? path[at]}`;
+        } else if (!isItemAt(at)) name += `.${path[at]}`;
         else {
             const id = typeof path[at] === 'number' ? ids?.[next++] : path[at];
             if (!id) return null;

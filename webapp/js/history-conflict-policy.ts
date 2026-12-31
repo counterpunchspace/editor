@@ -1,3 +1,5 @@
+import { PEN_POINTS_KEY } from './path-stroke';
+import { isPenPointAt } from './pen-point-keys';
 import { isRecord as isPlainRecord } from './type-guards';
 import {
     getPathSegments,
@@ -51,11 +53,23 @@ function keyedCollectionPathsOverlap(
 
 const isPlace = (segment: string): boolean => /^\d+$/.test(segment);
 
-/** Whether segment `at` names a shape of a drawing, or a node of a shape. */
+/** Whether segment `at` names a shape of a drawing, its node or pen point. */
 const isShapeItemAt = (segments: string[], at: number): boolean =>
     segments[0] === 'glyphs' &&
     segments[4] === 'shapes' &&
-    (at === 5 || (at === 7 && segments[6] === 'nodes'));
+    (at === 5 ||
+        (at === 7 && segments[6] === 'nodes') ||
+        isPenPointAt(segments, at));
+
+/** Whether a path is that of a whole list of pen points. */
+export const isPenPointList = (path: string): boolean => {
+    const segments = historyPathSegments(path);
+    return (
+        segments[4] === 'shapes' &&
+        segments.length > 6 &&
+        segments[segments.length - 1] === PEN_POINTS_KEY
+    );
+};
 
 export const isShapeItemPlace = (segments: string[], at: number): boolean =>
     isShapeItemAt(segments, at) && isPlace(segments[at]);
