@@ -145,28 +145,41 @@ describe('overview tiles of composites whose base changes its name', () => {
     };
     const names = () => here.getFontJsonSnapshot().glyphs.map((g) => g.name);
 
-    test('a rename and its undo whose glyphs were caught up first', async () => {
-        const rename = authorDoes(() =>
-            Font.fromData(author.getFontJsonSnapshot()).renameGlyphs(
-                new Map([['idotless', 'idotless.tmp']])
-            )
-        );
-        const undo = authorDoes(() => author.undo());
+    test.each([
+        ['its packet', (undo) => receiveCore(undo)],
+        [
+            'a catch-up of font-core',
+            () =>
+                here.applyDocumentCatchUp(
+                    'font-core',
+                    author.encodeDocumentState('font-core')
+                )
+        ]
+    ])(
+        'a rename whose undo arrives after the glyphs, in %s',
+        async (_name, receiveUndo) => {
+            const rename = authorDoes(() =>
+                Font.fromData(author.getFontJsonSnapshot()).renameGlyphs(
+                    new Map([['idotless', 'idotless.tmp']])
+                )
+            );
+            const undo = authorDoes(() => author.undo());
 
-        catchUp('idotless');
-        receiveCore(rename);
-        catchUp('i');
-        await settle();
-        // Font-core is one step behind: the component of “i” finds no glyph.
-        expect(names()).toContain('idotless.tmp');
-        redrawn.length = 0;
+            catchUp('idotless');
+            receiveCore(rename);
+            catchUp('i');
+            await settle();
+            // Font-core is one step behind: the component of “i” finds no glyph.
+            expect(names()).toContain('idotless.tmp');
+            redrawn.length = 0;
 
-        receiveCore(undo);
-        await settle();
-        expect(names()).toContain('idotless');
-        expect(redrawn).toContain('i');
-        expect(redrawn).not.toContain('unrelated');
-    });
+            receiveUndo(undo);
+            await settle();
+            expect(names()).toContain('idotless');
+            expect(redrawn).toContain('i');
+            expect(redrawn).not.toContain('unrelated');
+        }
+    );
 
     test('a base glyph deleted and restored, with its packets alone', async () => {
         const all = [];
@@ -195,6 +208,24 @@ describe('overview tiles of composites whose base changes its name', () => {
         authorDoes(() => author.undo());
         await receiveAll();
         expect(names()).toContain('idotless');
+        expect(redrawn).toContain('i');
+        expect(redrawn).not.toContain('unrelated');
+    });
+
+    test('a base glyph deleted while this window was away', async () => {
+        const base = author.glyphDocumentIdForName('idotless');
+        authorDoes(() =>
+            Font.fromData(author.getFontJsonSnapshot()).removeGlyph('idotless')
+        );
+        // Reconnecting fetches whole documents; no packet describes them.
+        const documents = author
+            .encodeDocumentSet()
+            .map(({ documentId }) => documentId)
+            .filter((id) => !id.startsWith('glyph:'));
+        for (const id of [base, ...documents])
+            here.applyDocumentCatchUp(id, author.encodeDocumentState(id));
+        await settle();
+        expect(names()).not.toContain('idotless');
         expect(redrawn).toContain('i');
         expect(redrawn).not.toContain('unrelated');
     });

@@ -6181,6 +6181,7 @@ export class PatchSyncEngine {
                 (!isLayoutDoc || layoutModeledBefore);
             if (!canSkipNoOpRebuild) {
                 if (documentId === FONT_CORE_DOCUMENT_ID) {
+                    this._takeStoredNamesInGlyphOrder();
                     this._rehydrateEntireFontJsonFromYDoc({
                         preserveDormantExisting: true
                     });
@@ -9792,6 +9793,28 @@ export class PatchSyncEngine {
             this._forgetGlyphNameForId(glyphId);
         }
         this._pendingDestroyedGlyphIds.clear();
+    }
+    /**
+     * A packet that renames a glyph can be followed by a catch-up instead of
+     * the packet that names it back. If glyph order now has the name the
+     * glyph’s own document stores, and not the one shown, the stored one is
+     * right.
+     */
+    private _takeStoredNamesInGlyphOrder(): void {
+        const order = new Set(this._readYGlyphOrderNames());
+        for (const [glyphId, shownName] of [...this._glyphNameById]) {
+            if (order.has(shownName)) continue;
+            const storedName = this._readGlyphStoredName(glyphId);
+            if (
+                !storedName ||
+                !order.has(storedName) ||
+                this._glyphIdByName.has(storedName)
+            )
+                continue;
+            this._deleteGlyphNameIfOwned(shownName, glyphId);
+            this._glyphIdByName.set(storedName, glyphId);
+            this._glyphNameById.set(glyphId, storedName);
+        }
     }
     private _syncGlyphNameIndexToOrder(options?: {
         pairSingleRename?: boolean;
