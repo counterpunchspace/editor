@@ -142,6 +142,7 @@ import {
     normalizeChangeLogEntry,
     resolveCollaborationOriginatingDrawing,
     resolveCommitOriginatingDrawing,
+    isLostHistoryItem,
     resolveHistoryTargetItem,
     resolveUndoSurfaceAffinity,
     resetLogCounter,
@@ -1687,6 +1688,8 @@ export class PatchSyncEngine {
         documentId?: string;
         isBackground?: boolean;
     }> = [];
+    /** Lost history items the user was told that undo or redo passes by. */
+    private readonly _toldLostItemIds = new Set<string>();
     /** What `_isTouchedByCollaborator` looks up, for the touches so far. */
     private _touchedRoots: {
         touches: PatchSyncEngine['_collaboratorTouches'];
@@ -15230,7 +15233,7 @@ export class PatchSyncEngine {
             .map(({ replayLimit }) => replayLimit);
         if (
             limits.includes('unknown') ||
-            (limits.length && limits.every((limit) => limit === 'lost')) ||
+            isLostHistoryItem(historyItem) ||
             this._historyItemOverlapsLaterCollaboratorEdit(historyItem)
         )
             return 'collaborator-edit';
@@ -15252,19 +15255,22 @@ export class PatchSyncEngine {
         historyTargetKey?: string | null,
         surface?: HistoryUndoSurface | null
     ): boolean {
+        const lostItemIds: string[] = [];
         const historyItem = this._resolveUndoHistoryItem(
             glyphName,
             drawingId,
             historyAction,
             historyTargetKey,
-            surface
+            surface,
+            lostItemIds
         );
-        if (!historyItem) return false;
+        if (!historyItem) return lostItemIds.length > 0;
         const eligibility = this._getReplayEligibility(
             historyItem,
             historyAction
         );
-        // Collaborator-edit-blocked items stay enabled so invoking undo/redo
+        // Collaborator-edit-blocked items stay enabled (so do lost ones with
+        // nothing before them) so invoking undo/redo
         // announces HistoryReplayProblem (author-only undo).
         return eligibility === 'ok' || eligibility === 'collaborator-edit';
     }
@@ -15293,6 +15299,31 @@ export class PatchSyncEngine {
             { runBeforeListeners: false }
         );
     }
+    /**
+     * Tell that undo or redo passes lost items by: once for each, or every
+     * time when there is nothing else to undo or redo.
+     */
+    private _announceLostHistoryItems(
+        itemIds: string[],
+        historyAction: 'undo' | 'redo',
+        isAll: boolean
+    ): void {
+        const untold = itemIds.filter((id) => !this._toldLostItemIds.has(id));
+        const told = isAll && !untold.length ? itemIds.slice(0, 1) : untold;
+        for (const historyItemId of told) {
+            this._toldLostItemIds.add(historyItemId);
+            recordCollabTrace('history-item-lost', [], {
+                historyAction,
+                historyItemId
+            });
+            this._announceHistoryReplayProblem({
+                kind: 'blocked',
+                reason: 'collaborator-edit',
+                historyAction,
+                historyItemId
+            });
+        }
+    }
     private _replayHistoryActionInScope(
         historyAction: 'undo' | 'redo',
         glyphName: string | undefined,
@@ -15306,6 +15337,7 @@ export class PatchSyncEngine {
         // A tick after undo must start a new history item, not extend the
         // one just undone; the held cloud send also goes out first.
         void this._editBursts.finalizeAll();
+        const lostItemIds: string[] = [];
         const wholeItem = itemId
             ? buildHistoryStackItems(this._changeLog).find(
                   ({ id, isActive }) =>
@@ -15316,8 +15348,10 @@ export class PatchSyncEngine {
                   drawingId,
                   historyAction,
                   historyTargetKey,
-                  surface
+                  surface,
+                  lostItemIds
               );
+        this._announceLostHistoryItems(lostItemIds, historyAction, !wholeItem);
         if (!wholeItem) return null;
         const historyItem = this._splitListsNearCollaborators(wholeItem);
         const eligibility = this._getReplayEligibility(
@@ -22398,15 +22432,20 @@ export class PatchSyncEngine {
         drawingId: string | null | undefined,
         historyAction: 'undo' | 'redo',
         historyTargetKey?: string | null,
-        surface?: HistoryUndoSurface | null
+        surface?: HistoryUndoSurface | null,
+        lostItemIds?: string[]
     ): HistoryStackItem | null {
-        return resolveHistoryTargetItem(this._changeLog, {
-            glyphName: glyphName ?? null,
-            layerId: drawingId ?? null,
-            historyAction,
-            historyTargetKey: historyTargetKey ?? null,
-            surface: surface ?? null
-        });
+        return resolveHistoryTargetItem(
+            this._changeLog,
+            {
+                glyphName: glyphName ?? null,
+                layerId: drawingId ?? null,
+                historyAction,
+                historyTargetKey: historyTargetKey ?? null,
+                surface: surface ?? null
+            },
+            lostItemIds
+        );
     }
     private _deriveHistoryTarget(
         path: (string | number)[]
@@ -25052,6 +25091,7 @@ export class PatchSyncEngine {
         if (!conflictingCandidates.length) return false;
         const matchesPath = createHistoryPathOverlapMatcher(paths);
         for (const other of conflictingCandidates) {
+            if (isLostHistoryItem(other)) continue;
             if (other.touchedPaths?.length) {
                 for (const touchedPath of other.touchedPaths) {
                     if (touchedPath && matchesPath(touchedPath)) return true;

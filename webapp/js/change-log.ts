@@ -539,8 +539,9 @@ export interface ChangeLogEntry {
     /**
      * Set by main on another window’s edit that met a collaborator’s: the
      * collaborator’s value stands ('lost'), or the entry’s values can’t be
-     * told ('unknown'). An item with an unknown entry, or with lost ones
-     * only, is never undone or redone. Not part of the cloud’s protocol.
+     * told ('unknown'). An item with an unknown entry is never undone or
+     * redone; one with lost ones only changed nothing, and undo and redo
+     * pass it by. Not part of the cloud’s protocol.
      */
     replayLimit?: 'lost' | 'unknown';
     /** Value before the change (undefined for "add" ops) */
@@ -1659,22 +1660,45 @@ function collectMatchingHistoryItems(
     return matching;
 }
 
+/**
+ * The item that undo or redo replays next. The ids of the lost ones it passes
+ * by on the way there are added to `lostItemIds`, the latest first.
+ */
 export function resolveHistoryTargetItem(
     entries: ChangeLogEntry[],
     options: HistorySurfaceFilterOptions & {
         historyAction: 'undo' | 'redo';
-    }
+    },
+    lostItemIds: string[] = []
 ): HistoryStackItem | null {
-    const selected = selectHistoryTarget(
-        collectMatchingHistoryItems(entries, options),
-        options.historyAction
-    );
-    return selected ? stripMutableHistoryItem(selected) : null;
+    const items = collectMatchingHistoryItems(entries, options);
+    for (;;) {
+        const selected = selectHistoryTarget(
+            items,
+            options.historyAction,
+            lostItemIds
+        );
+        if (!selected) return null;
+        if (!isLostHistoryItem(selected))
+            return stripMutableHistoryItem(selected);
+        lostItemIds.push(selected.id);
+    }
+}
+
+/** Whether a collaborator’s values stand in place of all the item changed. */
+export function isLostHistoryItem({ entries }: HistoryStackItem): boolean {
+    let isLost = false;
+    for (const entry of entries) {
+        if (!isReplayableHistoryEntry(entry)) continue;
+        if (entry.replayLimit !== 'lost') return false;
+        isLost = true;
+    }
+    return isLost;
 }
 
 type HistoryTargetCandidate = Pick<
     HistoryStackItem,
-    'isActive' | 'createdSeq' | 'transitionSeq' | 'replayable'
+    'id' | 'isActive' | 'createdSeq' | 'transitionSeq' | 'replayable'
 >;
 
 function latestCreatedSeq(items: HistoryTargetCandidate[]): number {
@@ -1697,16 +1721,18 @@ function isDiscardedRedoBranch(
 
 /**
  * One LIFO stack per surface: undo takes the most recently applied
- * (changed or redone) item, redo the most recently undone one.
+ * (changed or redone) item, redo the most recently undone one, but none of
+ * `passedIds`.
  */
 export function selectHistoryTarget<T extends HistoryTargetCandidate>(
     surfaceItems: T[],
-    historyAction: 'undo' | 'redo'
+    historyAction: 'undo' | 'redo',
+    passedIds: readonly string[] = []
 ): T | null {
     const latestCreated = latestCreatedSeq(surfaceItems);
     let selected: T | null = null;
     for (const item of surfaceItems) {
-        if (!item.replayable) {
+        if (!item.replayable || passedIds.includes(item.id)) {
             continue;
         }
         if (historyAction === 'undo' ? !item.isActive : item.isActive) {

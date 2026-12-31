@@ -1392,3 +1392,73 @@ test('an edit after a rename meets what a collaborator changed before it', () =>
     expect(main.problems).toEqual([BLOCKED]);
     expect(x()).toBe(900);
 });
+
+describe('an edit that lost to a collaborator’s', () => {
+    const setWidth = (win, width) =>
+        edit(win, (d) => {
+            d.width = width;
+        });
+    /** The linked window’s edits lose; each is delivered to main. */
+    const lose = ({ main, linked, other }) => {
+        const theirs = [901, 902].map((width) => {
+            setWidth(other, width);
+            return deliver(other, main);
+        });
+        for (const width of [333, 334]) {
+            setWidth(linked, width);
+            deliver(linked, main, FROM_LINKED);
+        }
+        return theirs;
+    };
+    const anchorX = (win) => stored(win).anchors[0].x;
+
+    test('is passed by: the edit before it is undone and redone', () => {
+        const windows = openThree(100, 900);
+        const { main, linked, other } = windows;
+        edit(main, (d) => {
+            d.anchors[0].x = 7;
+        });
+        const mine = main.out.splice(0);
+        receive(linked, mine, FROM_MAIN);
+        receive(other, mine);
+        const lost = main.engine.getChangeLog().length;
+        lose(windows);
+        const ids = main.engine
+            .getChangeLog()
+            .slice(lost)
+            .map(({ historyItemId }) => historyItemId);
+        expect(stored(main).width).toBe(902);
+
+        use(main);
+        expect(main.engine.canUndo('A', 'M1')).toBe(true);
+        expect(replay(main)).not.toBeNull();
+        expect(anchorX(main)).toBe(100);
+        expect(stored(main).width).toBe(902);
+        // The user is told of both, once.
+        expect(main.problems).toEqual([BLOCKED, BLOCKED]);
+        expect(main.refusedItems).toEqual([...ids].reverse());
+        expect(replay(main, 'redo')).not.toBeNull();
+        expect(replay(main)).not.toBeNull();
+        expect(anchorX(main)).toBe(100);
+        expect(main.problems).toHaveLength(2);
+
+        // With nothing left to undo, that is said each time.
+        expect(replay(main)).toBeNull();
+        expect(replay(main)).toBeNull();
+        expect(main.problems).toHaveLength(4);
+    });
+
+    test('doesn’t uncover an older edit of the same value', () => {
+        const windows = openThree(100, 900);
+        const { main, linked, other } = windows;
+        setWidth(main, 640);
+        const mine = main.out.splice(0);
+        receive(linked, mine, FROM_MAIN);
+        receive(other, mine);
+        lose(windows);
+        const before = document(main);
+        expect(replay(main)).toBeNull();
+        expect(main.problems).toEqual([BLOCKED, BLOCKED, BLOCKED]);
+        expect(document(main)).toEqual(before);
+    });
+});
