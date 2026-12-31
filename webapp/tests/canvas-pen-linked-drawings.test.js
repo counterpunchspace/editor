@@ -138,4 +138,27 @@ describe('the pen in linked drawings, with a collaborator', () => {
                 .shapes[AT.open].nodes.map(({ id }) => id)
         ).toEqual(ids());
     });
+
+    test('undoing a point at the start keeps each point’s notes', async () => {
+        c.close();
+        c = openStructuralCanvas({
+            decorate(glyphs) {
+                for (const { shapes } of glyphs[0].layers)
+                    for (const node of shapes[AT.open].nodes)
+                        node.format_specific = { tool: { note: node.id } };
+            }
+        });
+        c.letRefreshRun();
+        const notes = (drawing) =>
+            clone(drawing).shapes[AT.open].nodes.map(
+                ({ format_specific }) => format_specific.tool.note
+            );
+        const before = notes(c.mine('n'));
+        select(c, { nodes: points(AT.open, 0) });
+        click(550, -40);
+        c.editor.undoActivePathDrawingStep();
+        await finish();
+        expect(notes(c.model('n').toJSON())).toEqual(before);
+        expect(notes(c.mine('n'))).toEqual(before);
+    });
 });
