@@ -2099,6 +2099,38 @@ describe('CloudPlugin.openAsset', () => {
         expect(window.alert).not.toHaveBeenCalled();
     });
 
+    test('tells the linked windows of a deleted asset’s new place, then the status', () => {
+        const { readFontHome } = require('../js/font-home.ts');
+        const currentFont = {
+            path: 'asset-1',
+            name: 'Deleted',
+            sourcePlugin: { getId: () => 'cloud' },
+            documentState: { loseSource: jest.fn() }
+        };
+        const sent = [];
+        const { fontManager, windowSync, windowRole } = window;
+        window.fontManager = { currentFont };
+        window.windowRole = {
+            isMainWindow: () => true,
+            isLinkedWindow: () => false
+        };
+        window.windowSync = {
+            announceFontHome: () => sent.push(readFontHome(currentFont).uri),
+            broadcastCloudConnectionStatus: () => sent.push('status')
+        };
+        plugin._cloudAdapter = { disconnect: jest.fn(), status: 'connected' };
+        plugin._activeAssetId = 'asset-1';
+        try {
+            plugin.handleDeletedAsset('asset-1', undefined, {
+                suppressAlert: true
+            });
+        } finally {
+            Object.assign(window, { fontManager, windowSync, windowRole });
+        }
+        expect(sent[0]).toBe('memory://Deleted.babelfont');
+        expect(sent.slice(1)).toContain('status');
+    });
+
     test('maps deleted room-token reconnect failures back to deleted asset handling', async () => {
         window.fontManager = {
             currentFont: {

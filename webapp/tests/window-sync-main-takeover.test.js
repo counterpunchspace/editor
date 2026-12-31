@@ -20,6 +20,8 @@ const { PatchSyncEngine } = require('../js/patch-sync-engine');
 const { WindowSync } = require('../js/window-sync');
 const { CloudDurableWal } = require('../js/cloud-durable-wal');
 const { applyUnsentRowsInOrder } = require('../js/cloud-adapter-wal-restore');
+const { collaborationMessageKey } = require('../js/collaboration-message');
+const { mergeUpdates } = require('../js/rust-yrs');
 const { trackPendingCommit } = require('../js/pending-edits');
 const { loadFontHandover } = require('../js/main-takeover');
 const { readFontHandover } = require('../js/font-handover');
@@ -361,18 +363,20 @@ describe('taking over a cloud font', () => {
         const linked = openWindow('linked');
         main.ignores = true;
         setWidth(linked.engine, 'a', 410);
+        const append = jest
+            .spyOn(CloudDurableWal.prototype, 'append')
+            .mockRejectedValue(new Error('The disk is full.'));
         await crashMain(linked);
-        jest.spyOn(CloudDurableWal.prototype, 'append').mockRejectedValueOnce(
-            new Error('The disk is full.')
-        );
         linked.sync.claimMainWindow();
-        await until(() =>
-            document.body.textContent.includes('The disk is full.')
+        await until(
+            () => linked.sync.mainLivenessState.kind === 'linked-missing'
         );
+        expect(document.body.textContent).toContain('The disk is full.');
         expect(linked.reload).not.toHaveBeenCalled();
         expect(linked.sync.linkedReadOnly).toBe(true);
 
         // Trying again works, and keeps the edit.
+        append.mockRestore();
         await takeOver(linked);
         const after = await roomAfterTakeover(room);
         expect(widths(after.room).a).toBe(410);
@@ -623,6 +627,25 @@ describe('what a takeover can’t keep', () => {
         await until(() => linked.reload.mock.calls.length);
     });
 
+    test('going on without one silent window doesn’t cover the next', async () => {
+        const linked = openWindow('linked');
+        const first = openWindow('first');
+        const second = openWindow('second');
+        await crashMain(linked, first, second);
+        first.sync._handleMessage = () => {};
+        linked.sync.claimMainWindow();
+        await until(goOn);
+        const told = document.getElementById('linked-make-main-banner');
+        expect(told.textContent.match(/doesn’t answer/g)).toHaveLength(1);
+
+        second.sync._handleMessage = () => {};
+        goOn().click();
+        await until(() => goOn() && !told.isConnected);
+        expect(linked.reload).not.toHaveBeenCalled();
+        goOn().click();
+        await until(() => linked.reload.mock.calls.length);
+    });
+
     test('changes of a glyph this window hasn’t loaded: the user is told, and decides', async () => {
         const linked = openWindow('linked');
         let update;
@@ -731,6 +754,93 @@ describe('edits of a cloud font that main hasn’t confirmed', () => {
         after.room.destroy();
     });
 
+    /** Main’s log: it stores a burst of edits as one row with an id of its own. */
+    async function openMainLog() {
+        const wal = new CloudDurableWal();
+        await wal.load(assetId);
+        const append = (edits) => {
+            const [first] = edits;
+            const last = edits[edits.length - 1];
+            const message = {
+                ...first.envelope,
+                localSequence: last.envelope.localSequence
+            };
+            return wal.append({
+                assetId,
+                documentId: first.documentId,
+                clientTransactionId: collaborationMessageKey(message),
+                updateBytes: mergeUpdates(edits.map(({ update }) => update)),
+                collaborationMessage: message,
+                state: 'applied',
+                createdAt: Date.now(),
+                attempts: 0
+            });
+        };
+        return { append, close: () => wal.close() };
+    }
+
+    test.each([
+        ['one window', []],
+        ['two windows, first the one that has them all', ['late']],
+        ['two windows, first the one that has only the last', ['late', 'first']]
+    ])(
+        'main has some of them, merged: %s',
+        async (_name, [hasLate, isLateFirst]) => {
+            const linked = openWindow('linked');
+            main.ignores = true;
+            const edit = async (width) => {
+                setWidth(linked.engine, 'a', width);
+                await settle();
+            };
+            for (const width of [410, 420, 430]) await edit(width);
+            const late = hasLate ? openWindow('late') : null;
+            late?.engine.applyDocumentSetState(
+                linked.engine.encodeDocumentSet()
+            );
+            for (const width of [440, 450]) await edit(width);
+            if (late) {
+                // Builds on edits that only the other window has.
+                setWidth(late.engine, 'a', 460);
+                await settle();
+            } else await edit(460);
+            const edits = linked.sync._unconfirmedEdits;
+            expect(edits).toHaveLength(6);
+
+            const log = await openMainLog();
+            await log.append(edits.slice(0, 1));
+            const windows = isLateFirst ? [late, linked] : [linked, late];
+            await Promise.all([
+                log.append(edits.slice(1, 4)),
+                windows[0]?.sync._storeUnconfirmedEdits()
+            ]);
+            await Promise.all([
+                windows[1]?.sync._storeUnconfirmedEdits(),
+                log.append(edits.slice(4, 6))
+            ]);
+            log.close();
+
+            const after = await roomAfterTakeover(room);
+            expect(widths(after.room).a).toBe(460);
+            after.room.destroy();
+        }
+    );
+
+    test('main lacks what the last of them builds on, and has the last', async () => {
+        const linked = openWindow('linked');
+        main.ignores = true;
+        for (const width of [410, 420, 430]) {
+            setWidth(linked.engine, 'a', width);
+            await settle();
+        }
+        const log = await openMainLog();
+        await log.append(linked.sync._unconfirmedEdits.slice(1));
+        log.close();
+        await linked.sync._storeUnconfirmedEdits();
+        const after = await roomAfterTakeover(room);
+        expect(widths(after.room).a).toBe(430);
+        after.room.destroy();
+    });
+
     test('they are stored for the account main sends them for', async () => {
         const linked = openWindow('linked');
         roomHasAll({ userId: 'user-1' });
@@ -776,6 +886,59 @@ describe('edits of a cloud font that main hasn’t confirmed', () => {
         expect(widths(after.room)).toEqual({ a: 700, b: 730, c: 300 });
         after.room.destroy();
     }, 30000);
+});
+
+test('edits too large for one message to the room are merged into several', () => {
+    const { mergeUnconfirmedEdits } = require('../js/main-takeover');
+    const { fitEnvelopeForWal } = require('../js/cloud-envelope-budget');
+    const {
+        Doc,
+        encodeStateVector,
+        encodeStateAsUpdate,
+        applyUpdate
+    } = require('../js/rust-yrs');
+    let envelope;
+    main.engine.onLocalUpdate((_update, message) => (envelope ??= message));
+    setWidth(main.engine, 'a', 410);
+    expect(envelope.changes.length).toBeGreaterThan(0);
+    const author = new Doc();
+    const edits = Array.from({ length: 3000 }, (_, index) => {
+        const before = encodeStateVector(author);
+        author.getMap('font').set(`key${index}`, index);
+        const name = `glyph-with-a-long-name-${index}`;
+        return {
+            serials: { linked: index + 1 },
+            documentId: 'core',
+            update: encodeStateAsUpdate(author, before),
+            envelope: {
+                ...envelope,
+                transactionId: `tx${index}`,
+                // A deleted glyph is named whatever else is left out.
+                changes: [{ path: `glyphs.${name}:`, op: 'delete' }],
+                localSequence: index + 1,
+                metadata: {
+                    ...envelope.metadata,
+                    changedGlyphNames: [name],
+                    historyItemId: `tx${index}`
+                }
+            }
+        };
+    });
+    const merged = mergeUnconfirmedEdits(edits);
+    const room = new Doc();
+    const keys = new Set();
+    for (const edit of merged) {
+        expect(fitEnvelopeForWal(edit.envelope, 'core').tooLarge).toBeNull();
+        keys.add(collaborationMessageKey(edit.envelope));
+        applyUpdate(room, edit.update);
+    }
+    expect(keys.size).toBe(merged.length);
+    expect(merged.length).toBeGreaterThan(1);
+    expect(merged.length).toBeLessThan(200);
+    expect(merged[merged.length - 1].serials).toEqual({ linked: 3000 });
+    expect(room.getMap('font').toJSON()).toEqual(
+        author.getMap('font').toJSON()
+    );
 });
 
 test('undo in a linked window takes back its own edit, not main’s of the same number', async () => {

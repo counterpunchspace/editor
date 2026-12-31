@@ -786,6 +786,8 @@ function openSaveAsDialog(
             if (dest !== 'cloud') writeSetting(LAST_FORMAT_KEY, format());
             if (version) writeSetting(LAST_GLYPHS_VERSION_KEY, String(version));
         } catch (error) {
+            // Linked windows may have heard of the new place meanwhile.
+            window.windowSync?.announceFontHome();
             outcome = isAbortError(error) ? 'cancelled' : 'failed';
             if (!isAbortError(error)) console.error('Save As failed', error);
             reportError(error);

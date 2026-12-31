@@ -687,6 +687,7 @@ export class CloudPlugin extends FilesystemPlugin {
         currentFont.fileHandle = undefined;
         currentFont.directoryHandle = undefined;
         currentFont.documentState.loseSource();
+        window.windowSync?.announceFontHome();
         const prevAlertedError =
             this._assetConnectionState.get(assetId)?.lastAlertedError;
         this._disconnectCurrent();

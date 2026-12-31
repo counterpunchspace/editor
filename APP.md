@@ -180,7 +180,9 @@ record is deleted once the font is open, or half a year later if it never is.
 
 Main tells its linked windows where the font is saved and what its file held
 when main last read or wrote it (`font-home`, `webapp/js/font-home.ts`), when
-it opens the font and after every save, Save As or change from outside. They
+it opens the font, after every save, Save As (also a failed one) or change
+from outside, and when the font moves to Memory as its cloud asset was
+deleted. They
 follow with their path and URL and know from it alone whether the font is in
 the cloud. The new main opens that file, and only a handover stored for it.
 Its first save compares the file with what the old main knew, and asks before

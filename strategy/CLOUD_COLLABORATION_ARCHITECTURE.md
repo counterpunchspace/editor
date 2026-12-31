@@ -1024,15 +1024,17 @@ drops them when main’s `cloud-connection-status` lists their serials as
 `confirmed`, which main does only while no relay, persist or queued packet is
 under way and the room has every edit, and for each window only up to the
 first message that didn’t come. From 500 on, the kept updates are merged into
-one per document. When main is missing or closing, the
+one per document, or a few where one message would be too large. When main is missing or closing, the
 linked window writes the rest to the WAL (`storeUnconfirmedEdits`,
 `webapp/js/main-takeover.ts`). On “Make this the main window” it also collects
 the other linked windows’ updates (`hand-over-edits`), then reloads as main,
 and the normal session restore sends the rows. They are ordinary WAL rows with
 the original updates, so an edit the room has already is a no-op, and neither
-the stored data nor the room protocol differs. Windows write one after the
-other, each its whole list to the end of the log, so that a row never comes
-before one it builds on.
+the stored data nor the room protocol differs. Each window appends the rows
+the log lacks, beside main and the other windows, so a row can stand before
+one it builds on, which the room would refuse. Loading the log
+(`CloudDurableWal.load`) therefore orders each document’s rows by what they
+build on (`webapp/js/cloud-wal-order.ts`), in memory only.
 
 | Path | Linked windows |
 | --- | --- |

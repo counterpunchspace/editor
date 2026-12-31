@@ -49,21 +49,11 @@ export type FontHandover = {
 };
 
 /**
- * Put edits into the write-ahead log of a cloud font. An edit keeps its id,
- * so one that main stored already stays a single row. Another window can have
- * stored some of them, and lack earlier ones that they build on: all go to the
- * end, in order, one window after the other.
+ * Put edits into the write-ahead log of a cloud font. An edit keeps its id, so
+ * one that main or another window stored already stays the row it is. The log
+ * can then have an edit after one that builds on it: loading it puts them right.
  */
 export async function storeUnconfirmedEdits(
-    ...args: Parameters<typeof writeUnconfirmedEdits>
-): Promise<void> {
-    const write = () => writeUnconfirmedEdits(...args);
-    const { locks } = navigator;
-    if (locks) await locks.request(`counterpunch-keep-edits:${args[0]}`, write);
-    else await write();
-}
-
-async function writeUnconfirmedEdits(
     assetId: string,
     edits: readonly UnconfirmedEdit[],
     bridge: PatchSyncEngine,
@@ -74,20 +64,20 @@ async function writeUnconfirmedEdits(
     const wal = new CloudDurableWal();
     wal.userId = userId;
     try {
-        let seq = Math.max(
-            0,
-            ...(await wal.load(assetId)).map((row) => row.seq ?? 0)
-        );
+        await wal.load(assetId);
         for (const { documentId, update, envelope, dependsOn } of edits) {
             const { message } = fitEnvelopeForWal(
                 toWireReplayValues(envelope),
                 documentId
             );
-            await wal.append({
+            const id = {
                 assetId,
                 documentId,
-                seq: ++seq,
-                clientTransactionId: collaborationMessageKey(message),
+                clientTransactionId: collaborationMessageKey(message)
+            };
+            if (wal.getRecord(id)) continue;
+            await wal.append({
+                ...id,
                 dependsOn: dependsOn ?? [],
                 updateBytes: update,
                 collaborationMessage: message,
@@ -109,9 +99,10 @@ async function writeUnconfirmedEdits(
 }
 
 /**
- * One edit for each document, so that a long time without an answer from main
- * doesn’t fill the memory. The font’s own document goes after the glyphs: it
- * announces their revisions.
+ * One edit for each document, or a few where one would be too large for the
+ * room, so that a long time without an answer from main doesn’t fill the
+ * memory. The font’s own document goes after the glyphs: it announces their
+ * revisions.
  */
 export function mergeUnconfirmedEdits(
     edits: readonly UnconfirmedEdit[]
@@ -122,7 +113,7 @@ export function mergeUnconfirmedEdits(
         if (list) list.push(edit);
         else byDocument.set(edit.documentId, [edit]);
     }
-    const merged = [...byDocument.values()].map(mergeEditsOfDocument);
+    const merged = [...byDocument.values()].flatMap(mergeEditsOfDocument);
     const isOfGlyph = ({ documentId }: UnconfirmedEdit) =>
         documentId.startsWith('glyph:');
     const glyphs = merged.filter(isOfGlyph);
@@ -137,33 +128,36 @@ export function mergeUnconfirmedEdits(
     ];
 }
 
-function mergeEditsOfDocument(edits: UnconfirmedEdit[]): UnconfirmedEdit {
+function mergeEditsOfDocument(edits: UnconfirmedEdit[]): UnconfirmedEdit[] {
     const [first] = edits;
-    if (edits.length === 1) return { ...first, dependsOn: undefined };
+    if (edits.length === 1) return [{ ...first, dependsOn: undefined }];
     const last = edits[edits.length - 1];
     const { documentId } = first;
+    const merged = mergeCollaborationMessages(
+        edits.map((edit) => toWireReplayValues(edit.envelope))
+    ) as CollaborationMessageEnvelope;
+    const { message: envelope, tooLarge } = fitEnvelopeForWal(
+        {
+            ...merged,
+            // An id of its own: the room may have one of these edits, and
+            // would take the rest for it.
+            transactionId: `${first.envelope.transactionId}+merged`,
+            localSequence: last.envelope.localSequence
+        },
+        documentId
+    );
+    if (tooLarge) {
+        const middle = Math.ceil(edits.length / 2);
+        return [edits.slice(0, middle), edits.slice(middle)].flatMap(
+            mergeEditsOfDocument
+        );
+    }
     const serials: Record<string, number> = {};
     for (const edit of edits)
         for (const [windowId, serial] of Object.entries(edit.serials))
             serials[windowId] = Math.max(serials[windowId] ?? 0, serial);
-    const envelope = mergeCollaborationMessages(
-        edits.map((edit) => toWireReplayValues(edit.envelope))
-    ) as CollaborationMessageEnvelope;
-    return {
-        serials,
-        documentId,
-        update: mergeUpdates(edits.map(({ update }) => update)),
-        envelope: fitEnvelopeForWal(
-            {
-                ...envelope,
-                // An id of its own: the room may have one of these edits, and
-                // would take the rest for it.
-                transactionId: `${first.envelope.transactionId}+merged`,
-                localSequence: last.envelope.localSequence
-            },
-            documentId
-        ).message
-    };
+    const update = mergeUpdates(edits.map((edit) => edit.update));
+    return [{ serials, documentId, update, envelope }];
 }
 
 const DB_NAME = 'counterpunch-main-takeover';

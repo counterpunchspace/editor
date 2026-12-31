@@ -175,6 +175,7 @@ Do it in the same change. Never hand-edit generated docs.
     - `preview-edit-lost`: an arrow-key preview edit wasn’t committed, with the cause, and the user was told (`outline-editor.ts`).
     - `pen-steps-lost`: a remote edit changed the contour the user was drawing with the pen, so its uncommitted steps were dropped, and the user was told (`outline-editor.ts`).
     - `main-takeover-edits-stored`: a linked window put edits main never confirmed into the write-ahead log, because main was gone or closing, or to become main itself (`main-takeover.ts`). An edit still open then is committed as `transaction-part-committed` with the cause `main-takeover`.
+    - `wal-rows-reordered`: the write-ahead log held rows before ones they build on, as several windows wrote to it; loading put them in order (`cloud-wal-order.ts`).
     - `main-takeover-font-stored`: a linked window stored the documents and history of a font without a room, to open them again as main.
     - `history-take-back-sent`: after a failed undo or redo, main told its linked windows to take back the history entry (`window-sync.ts`).
     - `history-take-back-unsent`: a failed undo or redo came without its history item, so no take-back could be sent.

@@ -573,12 +573,15 @@ export type LinkedEditsArrival =
     /** Main runs a version that can’t tell. */
     | { kind: 'old-main' };
 
+/** `id` names the window that has it, and why it can’t be kept. */
+type TakeoverLoss = { id: string; text: string };
+
 /** With `losses`, the user can go on without what they name. */
-type TakeoverProblem = { text: string; losses: readonly string[] };
+type TakeoverProblem = { text: string; losses: readonly TakeoverLoss[] };
 
 class TakeoverLossError extends Error {
-    constructor(readonly losses: readonly string[]) {
-        super(losses.join(' '));
+    constructor(readonly losses: readonly TakeoverLoss[]) {
+        super([...new Set(losses.map(({ text }) => text))].join(' '));
     }
 }
 
@@ -1094,7 +1097,7 @@ export class WindowSync {
      * keeps it until it unloads, so a second linked window can’t claim too.
      * `acceptedLosses`: what the user read and goes on without.
      */
-    claimMainWindow(acceptedLosses: readonly string[] = []): void {
+    claimMainWindow(acceptedLosses: readonly TakeoverLoss[] = []): void {
         if (
             this._destroyed ||
             window.windowRole?.isMainWindow?.() === true ||
@@ -1156,7 +1159,9 @@ export class WindowSync {
      * Resolves only when it failed: this window is as before then, and says
      * why. Otherwise it reloads.
      */
-    private async _takeOver(acceptedLosses: readonly string[]): Promise<void> {
+    private async _takeOver(
+        acceptedLosses: readonly TakeoverLoss[]
+    ): Promise<void> {
         const isClaiming = () =>
             !this._destroyed && this._mainLiveness.kind === 'claiming-main';
         let handoverId: string | null;
@@ -1167,7 +1172,7 @@ export class WindowSync {
             );
             this._flushPendingYjsUpdates({ force: true });
             const losses = this._takeoverLosses(answers).filter(
-                (loss) => !acceptedLosses.includes(loss)
+                ({ id }) => !acceptedLosses.some((loss) => loss.id === id)
             );
             if (losses.length) throw new TakeoverLossError(losses);
             handoverId = await this._keepFontForReload(answers);
@@ -1192,27 +1197,35 @@ export class WindowSync {
         await new Promise<never>(() => {});
     }
     /** What this window as main would lack, for the user to decide. */
-    private _takeoverLosses(answers: readonly EditsHandedOverMsg[]): string[] {
-        const losses = answers.flatMap(({ problem }) =>
+    private _takeoverLosses(
+        answers: readonly EditsHandedOverMsg[]
+    ): TakeoverLoss[] {
+        const losses = answers.flatMap(({ windowId, problem }) =>
             problem
-                ? `Another window of this font couldn’t keep its changes: ${problem}`
+                ? {
+                      id: `${windowId} failed: ${problem}`,
+                      text: `Another window of this font couldn’t keep its changes: ${problem}`
+                  }
                 : []
         );
-        if (this._silentWindows.size)
-            losses.push(
-                'Another window of this font doesn’t answer, so changes made there may be missing. See if it’s busy or asks something, then try again.'
-            );
+        for (const windowId of this._silentWindows)
+            losses.push({
+                id: `${windowId} silent`,
+                text: 'Another window of this font doesn’t answer, so changes made there may be missing. See if it’s busy or asks something, then try again.'
+            });
         // The write-ahead log of a cloud font has them all.
         if (this._cloudAssetId()) return losses;
         const held = this._heldLinkedEdits().map(documentIdOf);
         if (held.length)
-            losses.push(
-                `This window has changes of ${this._describeDocuments(held)} but hasn’t loaded what they belong to. Make another window that shows it the main window.`
-            );
+            losses.push({
+                id: `held: ${[...new Set(held)].sort().join()}`,
+                text: `This window has changes of ${this._describeDocuments(held)} but hasn’t loaded what they belong to. Make another window that shows it the main window.`
+            });
         if (this._stoppedDocuments.size || this._bridge.hasBrokenDocuments)
-            losses.push(
-                'This window couldn’t take in every change. Make another window of the font the main window.'
-            );
+            losses.push({
+                id: 'incomplete',
+                text: 'This window couldn’t take in every change. Make another window of the font the main window.'
+            });
         return losses;
     }
     /** Put into the font, and onto the channel, what this window hasn’t yet. */
@@ -4232,7 +4245,7 @@ export class WindowSync {
         const button = banner.querySelector<HTMLButtonElement>(
             '[data-action="make-main"]'
         );
-        const claim = (acceptedLosses: readonly string[]) => () => {
+        const claim = (acceptedLosses: readonly TakeoverLoss[]) => () => {
             for (const each of banner.querySelectorAll('button'))
                 each.disabled = true;
             this.claimMainWindow(acceptedLosses);

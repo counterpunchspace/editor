@@ -1,5 +1,6 @@
 import { inspectYjsUpdateV1 } from './rust-yrs';
 import type { CollaborationMessageEnvelope } from './collaboration-message';
+import { inCausalOrder } from './cloud-wal-order';
 import { recordCollabTrace } from './collab-trace';
 import { Logger } from './logger';
 import type { StructuralBase } from './structural-edit-watch';
@@ -723,9 +724,16 @@ export class CloudDurableWal {
         }
         const byKey = new Map<string, CloudWalRecord>();
         const keysByTxId = new Map<string, string[]>();
+        const unvisited = new Map<string, string[]>();
         for (const record of pending) {
             const key = recordKey(record);
             byKey.set(key, record);
+            const rows = unvisited.get(record.documentId);
+            if (rows) {
+                rows.push(key);
+            } else {
+                unvisited.set(record.documentId, [key]);
+            }
             const list = keysByTxId.get(record.clientTransactionId);
             if (list) {
                 list.push(key);
@@ -751,8 +759,10 @@ export class CloudDurableWal {
                     continue;
                 }
                 for (const depKey of depKeys) {
-                    if (depKey !== key) {
-                        visit(depKey);
+                    // The rows of its document before it go first.
+                    const rows = unvisited.get(byKey.get(depKey)!.documentId)!;
+                    while (rows.length && !visited.has(depKey)) {
+                        visit(rows.shift()!);
                     }
                 }
             }
@@ -1006,6 +1016,17 @@ export class CloudDurableWal {
                 maxSeq = merged.seq;
             }
             this._putRecord(key, merged);
+        }
+        const rows = this.recordsFor();
+        const ordered = inCausalOrder(rows);
+        if (ordered.some((row, index) => row !== rows[index])) {
+            // Only here, not in the database, which other windows write too.
+            for (const row of ordered)
+                this._putRecord(recordKey(row), { ...row, seq: ++maxSeq });
+            recordCollabTrace('wal-rows-reordered', [], {
+                asset: assetId,
+                rows: rows.length
+            });
         }
         for (const keySet of [this._unpersisted, this._persistedKeys]) {
             for (const key of [...keySet]) {
