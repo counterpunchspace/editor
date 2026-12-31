@@ -144,6 +144,7 @@ import {
     resolveCommitOriginatingDrawing,
     hasOnlyLostEntries,
     isLostHistoryItem,
+    type IsAwaited,
     resolveHistoryTargetItem,
     resolveUndoSurfaceAffinity,
     resetLogCounter,
@@ -584,8 +585,6 @@ export type LocalUpdateMeta = {
     burstKey: string | null;
     /** Glyph rows a glyph-revision stamp announces (main holds it for them). */
     dependsOn?: string[];
-    /** See `CollaborationMessageEnvelope`. */
-    stepDocuments?: number;
 };
 
 export type LocalUpdateListener = (
@@ -649,7 +648,6 @@ interface LocalUpdateEmissionOptions {
     uiBatch?: CommittedUiBatch;
     renameBatch?: WorkerRenameBatchPart;
     sharedEmission?: SharedLocalEmission;
-    stepDocuments?: number;
     /**
      * Entries that describe the packet on the wire only. This
      * window's worker and committed-change listeners still see
@@ -10040,15 +10038,6 @@ export class PatchSyncEngine {
                   };
               })()
             : undefined;
-        const stepDocuments = isRenameBatch
-            ? 0
-            : this._countStepDocuments(
-                  packets.flatMap(
-                      ({ documentId, entries }) =>
-                          sharedEmission?.entriesByDocument?.get(documentId) ??
-                          entries
-                  )
-              );
         let index = 0;
         try {
             for (; index < packets.length; index += 1) {
@@ -10078,7 +10067,6 @@ export class PatchSyncEngine {
                               }
                             : {}),
                         ...(renameBatch ? { renameBatch } : {}),
-                        ...(stepDocuments > 1 ? { stepDocuments } : {}),
                         ...(sharedEmission ? { sharedEmission } : {})
                     }
                 );
@@ -10093,13 +10081,6 @@ export class PatchSyncEngine {
                 );
             }
         }
-    }
-    private _countStepDocuments(entries: ChangeLogEntry[]): number {
-        return new Set(
-            entries
-                .filter(isReplayableHistoryEntry)
-                .map(({ documentId }) => documentId)
-        ).size;
     }
     /**
      * Splits one commit's entries across its packets by the document each
@@ -10318,10 +10299,7 @@ export class PatchSyncEngine {
             'local'
         );
         const burstKey = this._currentBurstKey();
-        const meta: LocalUpdateMeta = {
-            burstKey,
-            stepDocuments: options?.stepDocuments
-        };
+        const meta: LocalUpdateMeta = { burstKey };
         const deliver = (includeCloudListeners = true): void => {
             pushCollabIntegrityEvent('emit-local', {
                 documentId,
@@ -15247,6 +15225,11 @@ export class PatchSyncEngine {
         );
         return true;
     }
+    /**
+     * Whether a part of the item waits in this window to be applied, such as
+     * for its glyph to load. Window sync, which holds it, answers.
+     */
+    awaitsHistoryItem: IsAwaited = () => false;
     // ── Undo / Redo ──────────────────────────────────────────────
     /**
      * Undo the most recently applied history item on the given surface.
@@ -22602,7 +22585,8 @@ export class PatchSyncEngine {
                 layerId: drawingId ?? null,
                 historyAction,
                 historyTargetKey: historyTargetKey ?? null,
-                surface: surface ?? null
+                surface: surface ?? null,
+                isAwaited: this.awaitsHistoryItem
             },
             lostItemIds
         );
@@ -25299,7 +25283,7 @@ export class PatchSyncEngine {
         if (!conflictingCandidates.length) return false;
         const matchesPath = createHistoryPathOverlapMatcher(paths);
         for (const other of conflictingCandidates) {
-            if (isLostHistoryItem(other)) continue;
+            if (isLostHistoryItem(other, this.awaitsHistoryItem)) continue;
             if (other.touchedPaths?.length) {
                 for (const touchedPath of other.touchedPaths) {
                     if (touchedPath && matchesPath(touchedPath)) return true;

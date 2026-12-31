@@ -7,6 +7,7 @@ import {
 import { getUndoRedoContext } from './undo-redo-context';
 import { EDIT_BURST_EVENT, type EditBurstEventDetail } from './edit-burst';
 import { Logger } from './logger';
+import { onDocumentBroken } from './yjs-update-integrity';
 import tippy, { type Instance as TippyInstance } from 'tippy.js';
 import { getTheme } from './tippy-utils';
 import { escapeHtml } from './ui/escape-html';
@@ -355,6 +356,8 @@ class HistoryViewController {
         ]) {
             window.addEventListener(eventName, () => this.scheduleRender());
         }
+        // An edit may have waited for a packet of that document.
+        onDocumentBroken(() => this.scheduleRender());
         document.addEventListener('visibilitychange', () => {
             if (!document.hidden && this.dirtyWhileHidden) {
                 this.scheduleRender();
@@ -482,7 +485,8 @@ class HistoryViewController {
                 glyphName: undoContext.undoGlyphName,
                 layerId: undoContext.undoDrawingId,
                 historyTargetKey: undoContext.historyTargetKey,
-                surface: undoContext.surface
+                surface: undoContext.surface,
+                isAwaited: window.patchSyncEngine.awaitsHistoryItem
             }
         );
 

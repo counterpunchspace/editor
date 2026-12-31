@@ -121,6 +121,74 @@ describe('history view', () => {
         };
     }
 
+    test('a lost edit dims once its document breaks and it waits no more', async () => {
+        resetLogCounter();
+        const broken = [];
+        jest.doMock('../js/yjs-update-integrity', () => ({
+            ...jest.requireActual('../js/yjs-update-integrity'),
+            onDocumentBroken: (listener) => broken.push(listener)
+        }));
+        const fields = {
+            timestamp: 1000,
+            historyItemId: 'history-1',
+            historyAction: 'change',
+            undoScope: 'layer'
+        };
+        mountHistoryView({
+            collaborationItems: [
+                baseItem({
+                    ...fields,
+                    id: 'message-1',
+                    summary: 'Resize glyph',
+                    label: 'Resize glyph',
+                    originatingGlyphName: 'A',
+                    originatingLayerId: 'layer-1',
+                    updateByteLength: 32,
+                    changedGlyphNames: ['A'],
+                    changedLayerIds: ['layer-1'],
+                    workerReplayTargets: [],
+                    changes: [
+                        { op: 'set', path: 'glyphs.A:layers.layer-1:width' }
+                    ]
+                })
+            ],
+            changeLogEntries: [
+                {
+                    ...createLogEntry({
+                        ...fields,
+                        windowId: 'main-1',
+                        windowRoleLabel: 'main',
+                        transactionLabel: 'Resize glyph',
+                        transactionId: 1,
+                        op: 'set',
+                        path: 'glyphs.A:layers.layer-1:width',
+                        oldValue: 600,
+                        newValue: 700
+                    }),
+                    replayLimit: 'lost'
+                }
+            ],
+            showUnreachable: true
+        });
+        jest.dontMock('../js/yjs-update-integrity');
+        const isDim = () =>
+            document
+                .querySelector('.history-entry')
+                .className.includes('history-entry-cmdz-unreachable');
+        const frame = () =>
+            new Promise((resolve) => requestAnimationFrame(resolve));
+        let isAwaited = true;
+        window.patchSyncEngine.awaitsHistoryItem = () => isAwaited;
+        window.dispatchEvent(new Event('glyphChanged'));
+        await frame();
+        expect(isDim()).toBe(false);
+
+        isAwaited = false;
+        for (const listener of broken) listener('glyph:b', new Error());
+        await frame();
+        expect(isDim()).toBe(true);
+    });
+
     test('renders reachable rows and collapses unreachable by default', () => {
         const tippy = require('tippy.js').default;
         resetLogCounter();

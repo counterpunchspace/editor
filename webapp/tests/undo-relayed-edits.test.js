@@ -21,6 +21,8 @@ const {
     use
 } = require('./helpers/structural-edits');
 
+const { namespaceHistoryItems } = require('../js/collaboration-message');
+const { WindowSync } = require('../js/window-sync');
 const { Font } = require('../js/babelfont-model');
 const { getUndoReachabilityForContext } = require('../js/change-log');
 
@@ -1302,33 +1304,6 @@ describe('a glyph’s part of a step waits in main while a collaborator edits th
         expectRefused(all.main, 'redo');
     });
 
-    test('undo waits for the other part when the first one lost', () => {
-        const { main, linked, other } = openThree(100, 900);
-        edit(main, (d) => {
-            d.anchors[0].x = 7;
-        });
-        const mine = main.out.splice(0);
-        receive(linked, mine, FROM_MAIN);
-        receive(other, mine);
-        edit(other, (d) => {
-            d.width = 777;
-        });
-        deliver(other, main);
-        setBoth(linked, 600);
-        const packets = linked.out.splice(0);
-        packets.sort((a) => (a.documentId === 'glyph:id-A' ? -1 : 1));
-        receive(main, packets.slice(0, 1), FROM_LINKED);
-        expect(widths(main)).toEqual([777, 500]);
-        expectRefused(main);
-        receive(main, packets.slice(1), FROM_LINKED);
-        expect(widths(main)).toEqual([777, 600]);
-        expect(replay(main)).not.toBeNull();
-        expect(widths(main)).toEqual([777, 500]);
-        expect(stored(main).anchors[0].x).toBe(7);
-        expect(replay(main)).not.toBeNull();
-        expect(stored(main).anchors[0].x).toBe(100);
-    });
-
     test('undo keeps it, when an undo and its redo both wait', () => {
         const all = openThree(100, 900);
         setBoth(all.linked, 600);
@@ -1923,5 +1898,208 @@ describe('a glyph that came back', () => {
         expect(width(linked)).toBe(500);
         deliver(linked, main, FROM_LINKED);
         expect(width(main)).toBe(500);
+    });
+});
+
+/**
+ * Main has put glyph b away when a step for A and b comes from the linked
+ * window. The part for A has lost; the one for b waits until b is loaded.
+ */
+describe('undo in main of a step of which one part lost', () => {
+    const previousRole = window.windowRole;
+    let sync;
+    let windows;
+    let stateOfB;
+
+    const send = (type, fields) => {
+        sync._handleMessage({
+            type,
+            sessionId: 'waits',
+            windowId: 'linked',
+            ...fields
+        });
+        sync._flushPendingYjsUpdates();
+    };
+    const partFor = (glyphId) =>
+        windows.step.find(({ documentId }) => documentId === glyphId);
+    const receiveStep = (packets) =>
+        send('yjs-update', {
+            serial: 1,
+            updates: packets.map(({ update, shared, documentId }) => ({
+                update,
+                documentId,
+                collaborationMessage: clone(shared)
+            }))
+        });
+    const loadB = () => {
+        windows.main.engine.applyDocumentCatchUp('glyph:id-b', stateOfB);
+        sync.drainDeltasHeldUntilLoaded();
+        sync._flushPendingYjsUpdates();
+    };
+    const widths = () =>
+        ['A', 'b'].map((name) => stored(windows.main, 'M1', name)?.width);
+    const anchorX = (win = windows.main) => stored(win).anchors[0].x;
+    /** What the History list and the undo command take for the next undo. */
+    const nextUndo = ({ engine } = windows.main) =>
+        getUndoReachabilityForContext(engine.getChangeLog(), {
+            glyphName: 'A',
+            layerId: 'M1',
+            isAwaited: engine.awaitsHistoryItem
+        }).nextUndoHistoryItemId;
+    const expectToWait = () => {
+        expectRefused(windows.main);
+        expect(windows.main.refusedItems).toEqual([nextUndo()]);
+        expect(nextUndo()).toMatch(/^linked:/);
+        windows.main.problems.length = 0;
+    };
+    const expectOlderEditUndone = (win = windows.main) => {
+        expect(nextUndo(win)).not.toMatch(/^linked:/);
+        expect(anchorX(win)).toBe(7);
+        expect(replay(win)).not.toBeNull();
+        expect(anchorX(win)).toBe(100);
+    };
+
+    beforeEach(() => {
+        jest.spyOn(console, 'error').mockImplementation(() => {});
+        window.windowRole = {
+            sessionId: 'waits',
+            isMainWindow: () => true,
+            isLinkedWindow: () => false,
+            getRoleLabel: () => 'main'
+        };
+        windows = openThree(100, 900);
+        const { main, linked, other } = windows;
+        edit(main, (d) => {
+            d.anchors[0].x = 7;
+        });
+        const mine = main.out.splice(0);
+        receive(linked, mine, FROM_MAIN);
+        receive(other, mine);
+        edit(other, (d) => {
+            d.width = 777;
+        });
+        deliver(other, main);
+        stateOfB = main.engine.encodeDocumentState('glyph:id-b');
+        use(main);
+        expect(main.engine.unloadCleanGlyphDocuments(['id-A'])).toEqual([
+            'id-b'
+        ]);
+        commitDrawings(
+            linked,
+            Object.fromEntries(
+                ['A', 'b'].map((name) => [
+                    name,
+                    { ...stored(linked, 'M1', name), width: 600 }
+                ])
+            ),
+            'M1',
+            'edit'
+        );
+        windows.step = linked.out.splice(0);
+        use(main);
+        sync = new WindowSync(main.engine, 'waits');
+    });
+    afterEach(() => {
+        sync.destroy();
+        window.windowRole = previousRole;
+    });
+
+    const expectStepUndone = () => {
+        expect(widths()).toEqual([777, 600]);
+        expect(replay(windows.main)).not.toBeNull();
+        expect(widths()).toEqual([777, 500]);
+        expect(windows.main.problems).toEqual([]);
+        expectOlderEditUndone();
+    };
+
+    // So a part that isn’t held never comes.
+    test('all parts of a step are sent in one message', async () => {
+        const { linked } = windows;
+        const sender = new WindowSync(linked.engine, 'waits');
+        const sent = [];
+        sender._peers.add('main');
+        sender._send = (message) => sent.push(message);
+        commitDrawings(
+            linked,
+            Object.fromEntries(
+                ['A', 'b'].map((name) => [
+                    name,
+                    { ...stored(linked, 'M1', name), width: 610 }
+                ])
+            ),
+            'M1',
+            'edit'
+        );
+        await Promise.resolve();
+        sender.destroy();
+        const [first, ...rest] = sent.filter(
+            ({ type }) => type === 'yjs-update'
+        );
+        expect(rest).toEqual([]);
+        expect(first.updates.map(({ documentId }) => documentId)).toEqual(
+            expect.arrayContaining(['glyph:id-A', 'glyph:id-b'])
+        );
+    });
+
+    test('waits for the other part, and undoes that', () => {
+        receiveStep(windows.step);
+        expect(widths()).toEqual([777, undefined]);
+        expectToWait();
+        loadB();
+        expectStepUndone();
+    });
+
+    test('goes on when the window closes after it sent the step', () => {
+        receiveStep(windows.step);
+        send('window-closing');
+        expectToWait();
+        loadB();
+        expectStepUndone();
+    });
+
+    test.each([
+        ['got lost', () => {}],
+        ['was never sent, as the window closed', () => send('window-closing')]
+    ])('doesn’t wait for a part that %s', (_what, then) => {
+        receiveStep([partFor('glyph:id-A')]);
+        then();
+        expectOlderEditUndone();
+    });
+
+    test('stops waiting when the document of the part breaks', () => {
+        receiveStep(windows.step);
+        expectToWait();
+        windows.main.engine.markDocumentBroken(
+            'glyph:id-b',
+            new Error('lost an update')
+        );
+        expectOlderEditUndone();
+    });
+
+    test('doesn’t wait for a part that was refused', () => {
+        loadB();
+        const { engine } = windows.main;
+        const apply = engine.applyRemoteUpdate.bind(engine);
+        jest.spyOn(engine, 'applyRemoteUpdate').mockImplementation(
+            (update, entries, messages, documentId, options) => {
+                if (documentId === 'glyph:id-b')
+                    throw new Error('can’t be read');
+                return apply(update, entries, messages, documentId, options);
+            }
+        );
+        receiveStep(windows.step);
+        expect(engine.isDocumentIdBroken('glyph:id-b')).toBe(true);
+        expectOlderEditUndone();
+    });
+
+    test('doesn’t wait after another window took the history over', () => {
+        receiveStep(windows.step);
+        expectToWait();
+        const { main } = windows;
+        const next = openWindow('next', main.engine.encodeDocumentSet());
+        next.engine.importChangeLog(
+            clone(namespaceHistoryItems(main.engine.getChangeLog(), 'main'))
+        );
+        expectOlderEditUndone(next);
     });
 });

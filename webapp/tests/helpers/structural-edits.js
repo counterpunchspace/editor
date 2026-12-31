@@ -128,12 +128,12 @@ function openWindow(name, state = null, clientId = null, font = fontJson()) {
     use(win);
     win.model = Font.fromData(engine.getDocView());
     use(win);
-    engine.onLocalUpdate((update, message, entries, documentId, meta) =>
+    engine.onLocalUpdate((update, message, entries, documentId) =>
         win.out.push({
             update: update.slice(),
             message,
             // What window sync gives the user’s other windows.
-            shared: withFullReplayValues(message, entries, meta.stepDocuments),
+            shared: withFullReplayValues(message, entries),
             documentId
         })
     );

@@ -92,11 +92,6 @@ export interface CollaborationMessageEnvelope {
      * glyph room passes it to font-core's revision feed once it is durable.
      */
     glyphRevision?: string;
-    /**
-     * How many documents the replayable changes of the whole step are for,
-     * if several. Only between windows of one user (`withFullReplayValues`).
-     */
-    stepDocuments?: number;
 }
 
 export type DerivedForwardChange = {
@@ -260,14 +255,12 @@ export function collaborationWireReplayValue(value: unknown): unknown {
  * objects included (a component’s `format_specific`, a drawing snapshot), or
  * it cannot undo or redo the other window’s edit. Fills them in from the
  * change-log entries the envelope was built from, and the ids of the items
- * their paths name by place, and in how many documents the whole step is.
+ * their paths name by place.
  */
 export function withFullReplayValues(
     envelope: CollaborationMessageEnvelope,
-    entries: readonly ChangeLogEntry[] | null | undefined,
-    stepDocuments?: number
+    entries: readonly ChangeLogEntry[] | null | undefined
 ): CollaborationMessageEnvelope {
-    if (stepDocuments) envelope = { ...envelope, stepDocuments };
     if (!entries?.length) {
         return envelope;
     }
@@ -324,10 +317,9 @@ export function withFullReplayValues(
 
 /** Back to what the cloud wire carries (see `withFullReplayValues`). */
 export function toWireReplayValues(
-    sent: CollaborationMessageEnvelope
+    envelope: CollaborationMessageEnvelope
 ): CollaborationMessageEnvelope {
-    const { stepDocuments, ...envelope } = sent;
-    let stripped = stepDocuments !== undefined;
+    let stripped = false;
     const changes = envelope.changes.map((change) => {
         const replayOldValue = collaborationWireReplayValue(
             change.replayOldValue
@@ -347,7 +339,7 @@ export function toWireReplayValues(
         const { itemIds: _itemIds, documentId: _documentId, ...wire } = change;
         return { ...wire, replayOldValue, replayNewValue };
     });
-    return stripped ? { ...envelope, changes } : sent;
+    return stripped ? { ...envelope, changes } : envelope;
 }
 
 /**
@@ -561,7 +553,6 @@ export function createChangeLogEntriesFromCollaborationMessageEnvelope(
             path: change.path,
             itemIds: change.itemIds,
             documentId: change.documentId,
-            stepDocuments: envelope.stepDocuments,
             oldValue: undefined,
             newValue: undefined,
             editSource: envelope.metadata.editSource ?? null,

@@ -59,6 +59,7 @@ import {
     createLinkedWindowCatchUpEnvelope,
     isCollaborationMessageEnvelope,
     namespaceHistoryItems,
+    resolveNamespacedHistoryItemId,
     toWireReplayValues,
     withFullReplayValues,
     type CollaborationMessageEnvelope
@@ -813,6 +814,7 @@ export class WindowSync {
         this._bridge = bridge;
         this._sessionId = window.windowRole?.sessionId ?? 'main';
         this._channelName = channelName;
+        bridge.awaitsHistoryItem = (id) => this._holdsPartOf(id);
         if (typeof BroadcastChannel !== 'undefined') {
             this._bindChannel(channelName);
             // Wire bridge's local updates to broadcast. The broadcast itself is
@@ -840,11 +842,7 @@ export class WindowSync {
                 this._queueOutboundBroadcast(
                     _update,
                     isCollaborationMessageEnvelope(collaborationMessage)
-                        ? withFullReplayValues(
-                              collaborationMessage,
-                              entries,
-                              meta?.stepDocuments
-                          )
+                        ? withFullReplayValues(collaborationMessage, entries)
                         : collaborationMessage,
                     documentId,
                     meta?.burstKey,
@@ -4096,6 +4094,26 @@ export class WindowSync {
             .filter((documentId) => this._isInFont(documentId))
             .flatMap((documentId) => this._heldUntilLoaded.peek(documentId))
             .filter((packet) => packet.fromCollaborator !== true);
+    }
+    /**
+     * Whether a packet with a part of the item is held here and can still be
+     * applied. A window sends all packets of a step in one message, so a part
+     * that is not here never comes.
+     */
+    private _holdsPartOf(historyItemId: string): boolean {
+        return this._heldLinkedEdits().some((packet) => {
+            const { collaborationMessage: message } = packet;
+            return (
+                isCollaborationMessageEnvelope(message) &&
+                message.metadata.historyAction === 'change' &&
+                resolveNamespacedHistoryItemId(
+                    message.metadata.historyItemId,
+                    message.windowId,
+                    this._bridge.windowId
+                ) === historyItemId &&
+                !this._bridge.isDocumentIdBroken(documentIdOf(packet))
+            );
+        });
     }
     /** The documents for the user: a few by name, the others as a count. */
     private _describeDocuments(documentIds: string[]): string {

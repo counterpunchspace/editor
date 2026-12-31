@@ -542,11 +542,6 @@ export interface ChangeLogEntry {
      */
     documentId?: string;
     /**
-     * How many documents the entries of a sent step are for, if several: each
-     * part comes in its own packet. Not part of the cloud’s protocol.
-     */
-    stepDocuments?: number;
-    /**
      * Set by main on another window’s edit that met a collaborator’s: the
      * collaborator’s value stands ('lost'), or the entry’s values can’t be
      * told ('unknown'). An item with an unknown entry is never undone or
@@ -668,9 +663,6 @@ function buildChangeLogEntry(
         path: fields.path,
         ...(fields.itemIds ? { itemIds: fields.itemIds } : {}),
         ...(fields.documentId ? { documentId: fields.documentId } : {}),
-        ...(fields.stepDocuments
-            ? { stepDocuments: fields.stepDocuments }
-            : {}),
         ...(fields.replayLimit ? { replayLimit: fields.replayLimit } : {}),
         oldValue: fields.oldValue,
         newValue: fields.newValue,
@@ -1635,6 +1627,9 @@ function computeHistoryState(entries: ChangeLogEntry[]): HistoryState {
     return cached.state;
 }
 
+/** Whether a part of a history item waits in this window to be applied. */
+export type IsAwaited = (historyItemId: string) => boolean;
+
 type HistorySurfaceFilterOptions = {
     glyphName?: string | null;
     layerId?: string | null;
@@ -1682,6 +1677,7 @@ export function resolveHistoryTargetItem(
     entries: ChangeLogEntry[],
     options: HistorySurfaceFilterOptions & {
         historyAction: 'undo' | 'redo';
+        isAwaited?: IsAwaited;
     },
     lostItemIds: string[] = []
 ): HistoryStackItem | null {
@@ -1693,7 +1689,7 @@ export function resolveHistoryTargetItem(
             lostItemIds
         );
         if (!selected) return null;
-        if (!isLostHistoryItem(selected))
+        if (!isLostHistoryItem(selected, options.isAwaited))
             return stripMutableHistoryItem(selected);
         lostItemIds.push(selected.id);
     }
@@ -1708,22 +1704,14 @@ export function hasOnlyLostEntries({ entries }: HistoryStackItem): boolean {
     );
 }
 
-/** The same, with no part of the item still on its way. */
-export function isLostHistoryItem(item: HistoryStackItem): boolean {
-    if (!hasOnlyLostEntries(item)) return false;
-    const arrived = new Map<string, Set<string | undefined>>();
-    const entries = item.entries.filter(isReplayableHistoryEntry);
-    for (const entry of entries) {
-        const key = transactionKey(item.id, entry);
-        if (!arrived.has(key)) arrived.set(key, new Set());
-        arrived.get(key)!.add(entry.documentId);
-    }
-    return entries.every(
-        (entry) =>
-            arrived.get(transactionKey(item.id, entry))!.size >=
-            (entry.stepDocuments ?? 1)
-    );
-}
+/**
+ * The same, with no part of the item still on its way: `isAwaited` is
+ * `PatchSyncEngine.awaitsHistoryItem`.
+ */
+export const isLostHistoryItem = (
+    item: HistoryStackItem,
+    isAwaited: IsAwaited = () => false
+): boolean => hasOnlyLostEntries(item) && !isAwaited(item.id);
 
 type HistoryTargetCandidate = Pick<
     HistoryStackItem,
@@ -1788,7 +1776,7 @@ export function selectHistoryTarget<T extends HistoryTargetCandidate>(
  */
 export function getUndoReachabilityForContext(
     entries: ChangeLogEntry[],
-    options: HistorySurfaceFilterOptions = {}
+    options: HistorySurfaceFilterOptions & { isAwaited?: IsAwaited } = {}
 ): {
     reachableHistoryItemIds: Set<string>;
     nextUndoHistoryItemId: string | null;
@@ -1805,7 +1793,7 @@ export function getUndoReachabilityForContext(
                 .filter(
                     (item) =>
                         item.replayable &&
-                        !isLostHistoryItem(item) &&
+                        !isLostHistoryItem(item, options.isAwaited) &&
                         !isDiscardedRedoBranch(item, latestCreated)
                 )
                 .map((item) => item.id)
