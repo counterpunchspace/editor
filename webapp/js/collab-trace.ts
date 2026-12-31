@@ -28,6 +28,8 @@ export interface CollabTraceState {
 }
 
 const MAX_ENTRIES = 1000;
+/** Marks a view of the font data (rust-doc-store.ts, which imports this file). */
+const RUST_DOC_PATH = Symbol.for('counterpunch.rustDocPath');
 
 function traceState(): CollabTraceState | null {
     const state =
@@ -142,14 +144,25 @@ function canonicalShape(
     };
 }
 
+/** What a view of the font data holds, read in one call; others as they are. */
+function plainValue(value: unknown): unknown {
+    const toJSON = (value as { toJSON?: unknown } | null | undefined)?.toJSON;
+    return typeof toJSON === 'function' ? toJSON.call(value) : value;
+}
+
 /** Width, shapes and anchors of a drawing (model object or JSON), or null. */
 export function canonicalDrawing(drawing: unknown): CanonicalDrawing | null {
-    let record = asRecord(drawing);
-    // A model drawing gives a view of the font data, and that gives plain
-    // values at once; read one by one, each value is a call into Rust.
-    while (typeof record?.toJSON === 'function') {
-        record = asRecord((record.toJSON as () => unknown)());
-    }
+    const source = asRecord(drawing);
+    // A model drawing gives a view of the font data. Its shapes and anchors
+    // are read in one call each: value by value, each value is a call into
+    // Rust, and the whole drawing at once includes a `format_specific` of any
+    // size, which takes WebAssembly memory that is never given back.
+    const record =
+        source &&
+        !(RUST_DOC_PATH in source) &&
+        typeof source.toJSON === 'function'
+            ? asRecord((source.toJSON as () => unknown)())
+            : source;
     if (!record) {
         return null;
     }
@@ -160,12 +173,15 @@ export function canonicalDrawing(drawing: unknown): CanonicalDrawing | null {
                 Number.isFinite(record.offset)
               ? record.offset
               : 0;
+    const width = record.width;
+    const shapes = plainValue(record.shapes);
+    const anchors = plainValue(record.anchors);
     return {
-        width: typeof record.width === 'number' ? round(record.width) : null,
-        shapes: (Array.isArray(record.shapes) ? record.shapes : [])
+        width: typeof width === 'number' ? round(width) : null,
+        shapes: (Array.isArray(shapes) ? shapes : [])
             .map((shape) => canonicalShape(shape, xOffset))
             .filter((shape): shape is CanonicalShape => shape !== null),
-        anchors: (Array.isArray(record.anchors) ? record.anchors : [])
+        anchors: (Array.isArray(anchors) ? anchors : [])
             .map((anchor): [string, number, number] => {
                 const point = asRecord(anchor) ?? {};
                 const x =

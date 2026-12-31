@@ -3341,6 +3341,25 @@ export function snapshotRustDocProxy<T>(value: T): T {
 }
 
 /**
+ * `snapshotRustDocProxy` for a caller that walks the value: a glyph, its
+ * drawings, one drawing and a `format_specific` come back as the view they
+ * are, so the caller reads them entry by entry. As one text they can take
+ * megabytes, and WebAssembly memory is never given back.
+ */
+export function snapshotRustDocPart<T>(value: T): T {
+    const path = getRustDocPath(value);
+    const isLarge =
+        path !== null &&
+        (path.length === 0 ||
+            (path[0] === 'glyphs' &&
+                (path.length <= 2 ||
+                    (path[2] === 'layers' && path.length <= 4) ||
+                    (isFormatSpecificGlyphPath(path) &&
+                        path[path.length - 1] === 'format_specific'))));
+    return isLarge ? value : snapshotRustDocProxy(value);
+}
+
+/**
  * Compute a drawing's canonical fingerprint directly in RustDocStore without
  * materializing full glyph/drawing JSON on the JS heap (CW-88).
  */

@@ -178,7 +178,7 @@ import {
     spliceArrayDiscard,
     syncReadWindowAfterDirectGlyphWrite,
     yrsDrawingToRustDoc,
-    snapshotRustDocProxy
+    snapshotRustDocPart
 } from './rust-doc-store';
 import {
     canonicalDrawing,
@@ -24886,7 +24886,7 @@ export class PatchSyncEngine {
             isShapeEntry = false,
             isNodeEntry = false
         ): unknown => {
-            const candidate = snapshotRustDocProxy(held);
+            const candidate = snapshotRustDocPart(held);
             if (Array.isArray(candidate)) {
                 return candidate.map((item) =>
                     prepare(item, isShapeEntry, isNodeEntry)
