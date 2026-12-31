@@ -11,6 +11,7 @@ Choose **Window → Open In New Window** to open another window on the same live
 - **Independent layouts**: Each window remembers its own pan, zoom, panel sizes, Overview mode (Normal or Matrix), active filter, and Docs panel state. Theme, snapping, and Python script buffers stay global across windows.
 - **Keep Main open**: Linked windows run through Main’s session (including cloud sync for cloud fonts). Closing Main closes its linked windows too.
 - **Save from any window**: Save always writes the font as it is in all its windows, including text you are still typing in one of them. Closing Main asks first if a linked window holds something that isn’t saved. If Main doesn’t have an edit yet, for example because its glyph isn’t loaded, Save tells you once instead of leaving it out silently. Save again to go on without it.
+- **If Main is gone**: If Main crashes, its linked windows become read-only and offer **Make this the main window**. Click it in one of them. That window reloads as Main and keeps every change, also those of the other linked windows. A font on your disk still has its unsaved changes and its undo history, so save it afterwards. If the file on disk changed in the meantime, Counterpunch asks before it replaces it. If another linked window doesn’t answer, you’re asked whether to go on without the changes made only there. A cloud font sends what is missing to the cloud, but its undo history starts empty.
 
 ## Working with several different fonts
 

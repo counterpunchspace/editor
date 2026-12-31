@@ -17,6 +17,8 @@ const entry = (path, extra = {}) => ({
     ...extra
 });
 
+global.structuredClone ??= (value) => JSON.parse(JSON.stringify(value));
+
 describe('folder source files', () => {
     test('formats come from the extension', () => {
         expect(folderSourceFormatForPath('/a/Font.ufo')).toBe('ufo');
@@ -238,5 +240,33 @@ describe('FolderSaveTracker', () => {
         expect(tracker.plan('ufo', true).glyphs).toEqual(['B']);
         tracker.reset();
         expect(tracker.plan('ufo', false).glyphs).toEqual([]);
+    });
+});
+
+describe('what a former linked window compares a folder with', () => {
+    const { snapshotOfBaseline } = require('../js/font-home');
+    const read = (text) =>
+        new FolderSourceState('ufo', { 'glyphs/A_.glif': bytes(text) });
+
+    test('what main read or wrote last, not what is there now', () => {
+        const main = read('old');
+        main.record('metainfo.plist', '<plist/>');
+        const { folderSource } = snapshotOfBaseline(
+            { folderSource: structuredClone(main.toRecord()) },
+            '/A.ufo',
+            { folderSource: read('newer') }
+        );
+        expect(folderSource.isUnchanged('glyphs/A_.glif', 'old')).toBe(true);
+        expect(folderSource.isUnchanged('glyphs/A_.glif', 'newer')).toBe(false);
+        expect(folderSource.layoutEntries()).toEqual(main.layoutEntries());
+        expect(folderSource.managedPaths()).toEqual(main.managedPaths());
+    });
+
+    test('every file counts as changed if nobody knows what main read', () => {
+        const { folderSource } = snapshotOfBaseline({}, '/A.ufo', {
+            folderSource: read('newer')
+        });
+        expect(folderSource.has('glyphs/A_.glif')).toBe(true);
+        expect(folderSource.isUnchanged('glyphs/A_.glif', 'newer')).toBe(false);
     });
 });

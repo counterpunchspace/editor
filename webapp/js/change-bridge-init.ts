@@ -3816,7 +3816,9 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         }
     ).localSparseBootstrap;
     if (localSparseBootstrap) {
-        bridge.seedFontDepsFromIndex(localSparseBootstrap.fontDeps);
+        // Handed-over documents have the edges, those of unsaved edits too.
+        if (!hasBootstrapDocuments)
+            bridge.seedFontDepsFromIndex(localSparseBootstrap.fontDeps);
         bridge.beginSparseWorkingSet(localSparseBootstrap.workingGlyphIds);
     } else if (sparseWorkingGlyphIds)
         bridge.beginSparseWorkingSet(sparseWorkingGlyphIds);
@@ -4633,8 +4635,10 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             window.dispatchEvent(
                 new CustomEvent('fontLoaded', {
                     detail: {
-                        path: openDetail.path,
-                        sourcePlugin: openDetail.sourcePlugin,
+                        path: sync.fontHome?.path ?? openDetail.path,
+                        sourcePlugin: sync.fontHome
+                            ? window.pluginRegistry?.get(sync.fontHome.pluginId)
+                            : openDetail.sourcePlugin,
                         residentFontData: fontData,
                         babelfontJson: '',
                         fileHandle: undefined,

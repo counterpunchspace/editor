@@ -184,6 +184,7 @@ import {
     normalizeManagedPath
 } from './managed-file-events';
 import { recordCollabTrace } from './collab-trace';
+import { finishFontHandover, HANDOVER_QUERY_PARAM } from './main-takeover';
 import tippy, { Instance as TippyInstance } from 'tippy.js';
 import 'tippy.js/dist/tippy.css';
 import { getTheme } from './tippy-utils';
@@ -1112,6 +1113,7 @@ export class OpenedFont {
             else await this.saveSingleFileSource(ticket);
             return true;
         }, options);
+        window.windowSync?.announceFontHome();
     }
     /** The compile worker's font was read for this save: is it still this one? */
     private assertStillCurrent(): void {
@@ -3120,6 +3122,7 @@ class FontManager {
                     generation
                 );
             })
+            .then(() => window.windowSync?.announceFontHome())
             .catch((error) => {
                 if (this._externalReloadState.generation !== generation) return;
                 console.error('External source change failed:', error);
@@ -4029,6 +4032,7 @@ class FontManager {
                 url.searchParams.delete('glyph_stack');
                 url.searchParams.delete('isInterpolating');
                 url.searchParams.delete('isAnimating');
+                url.searchParams.delete(HANDOVER_QUERY_PARAM);
                 window.history.replaceState(null, '', formatUrl(url));
             }
             // Reset the state manager's cached location so the startup
@@ -9041,11 +9045,24 @@ window.addEventListener('fontLoaded', async (event: Event) => {
                     detail.directoryHandle
                 );
             }
-            const sourceSnapshot = (
-                detail as { sourceSnapshot?: SourceSnapshot }
-            ).sourceSnapshot;
-            if (sourceSnapshot && fontManager!.currentFont)
-                applySourceSnapshot(fontManager!.currentFont, sourceSnapshot);
+        }
+        const { sourceSnapshot, handoverId } = detail as {
+            sourceSnapshot?: SourceSnapshot;
+            handoverId?: string;
+        };
+        if (sourceSnapshot && fontManager!.currentFont)
+            applySourceSnapshot(fontManager!.currentFont, sourceSnapshot);
+        window.windowSync?.announceFontHome();
+        if (handoverId && fontManager!.currentFont) {
+            // Its file lacks at least one change, and nobody knows which.
+            fontManager!.currentFont.documentState.noteChange();
+            void finishFontHandover(handoverId).catch((error: unknown) => {
+                console.warn(
+                    '[FontManager]',
+                    'Removing the handed-over font from storage failed:',
+                    error
+                );
+            });
         }
         if (!isActiveOpenSession(openSessionId)) return;
         emitOpenLifecycle(openSessionId, 'loadFontComplete', {

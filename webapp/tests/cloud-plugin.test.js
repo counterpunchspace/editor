@@ -2099,6 +2099,38 @@ describe('CloudPlugin.openAsset', () => {
         expect(window.alert).not.toHaveBeenCalled();
     });
 
+    test('tells the linked windows of a deleted asset’s new place, then the status', () => {
+        const { readFontHome } = require('../js/font-home.ts');
+        const currentFont = {
+            path: 'asset-1',
+            name: 'Deleted',
+            sourcePlugin: { getId: () => 'cloud' },
+            documentState: { loseSource: jest.fn() }
+        };
+        const sent = [];
+        const { fontManager, windowSync, windowRole } = window;
+        window.fontManager = { currentFont };
+        window.windowRole = {
+            isMainWindow: () => true,
+            isLinkedWindow: () => false
+        };
+        window.windowSync = {
+            announceFontHome: () => sent.push(readFontHome(currentFont).uri),
+            broadcastCloudConnectionStatus: () => sent.push('status')
+        };
+        plugin._cloudAdapter = { disconnect: jest.fn(), status: 'connected' };
+        plugin._activeAssetId = 'asset-1';
+        try {
+            plugin.handleDeletedAsset('asset-1', undefined, {
+                suppressAlert: true
+            });
+        } finally {
+            Object.assign(window, { fontManager, windowSync, windowRole });
+        }
+        expect(sent[0]).toBe('memory://Deleted.babelfont');
+        expect(sent.slice(1)).toContain('status');
+    });
+
     test('maps deleted room-token reconnect failures back to deleted asset handling', async () => {
         window.fontManager = {
             currentFont: {
@@ -5081,6 +5113,45 @@ describe('relayPeerWindowUpdateToCloud never drops a linked-window edit', () => 
         );
         expect(keptSessionRowCount(plugin)).toBe(0);
         expect(markDocumentBroken).not.toHaveBeenCalled();
+        done();
+    });
+
+    it('says the room has every edit only once no relay is under way', async () => {
+        const { done } = setUp(true);
+        let settle;
+        const plugin = fakePlugin({
+            _liveSession: {
+                userId: 'user-1',
+                relayForwardedUpdate: () =>
+                    new Promise((resolve) => (settle = resolve))
+            },
+            _relaysUnderway: 0,
+            getAssetConnectionStatus: () => 'connected',
+            getAssetConnectionDetail: () => undefined,
+            getAssetPendingSyncCount: () => 0,
+            getAssetTransferActivity: () => undefined,
+            getAssetWalHealth: () => undefined,
+            _assetNoticeByAssetId: new Map(),
+            _offlineEditLimit: { level: 'none' },
+            _sessionAllowsMutation: () => true,
+            _engineReadOnlyReason: () => null
+        });
+        const roomHasAllEdits = () =>
+            plugin._buildRelayConnectionState('asset-1').roomHasAllEdits;
+        expect(roomHasAllEdits()).toBe(true);
+        expect(plugin._buildRelayConnectionState('asset-1').userId).toBe(
+            'user-1'
+        );
+
+        const relayed = plugin.relayPeerWindowUpdateToCloud(
+            new Uint8Array([1]),
+            { id: 'x' },
+            'glyph:A'
+        );
+        expect(roomHasAllEdits()).toBe(false);
+        settle(true);
+        await relayed;
+        expect(roomHasAllEdits()).toBe(true);
         done();
     });
 

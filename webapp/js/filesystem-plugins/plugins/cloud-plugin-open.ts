@@ -1736,6 +1736,7 @@ export const cloudPluginOpenMethods = {
         currentFont.needsRecompile = false;
         // The rooms hold the font, and edits made since the upload are sent.
         currentFont.documentState.matchSource();
+        window.windowSync?.announceFontHome();
 
         const fileUri = `cloud://${assetId}`;
         if (window.stateManager) {

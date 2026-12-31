@@ -685,6 +685,7 @@ export type GlyphModelRebuildCause =
     | 'hydrate'
     | 'unload'
     | 'submit-refused'
+    | 'main-takeover'
     | 'read-only-refused'
     | 'null-commit-read-back'
     | 'history-replay'
@@ -13414,6 +13415,15 @@ export class PatchSyncEngine {
         };
     }
     /**
+     * Commit what an open transaction has so far, for a window about to
+     * reload: the transaction never ends in it.
+     */
+    commitOpenTransactionPart(cause: GlyphModelRebuildCause): void {
+        const step = this._commitBeforeModelRewrite(cause, null);
+        step?.rewritten();
+        step?.settled();
+    }
+    /**
      * True when a change to `onlyGlyphs` can’t touch what an open edit has
      * recorded: that stays uncommitted then, as every commit is a write to
      * the room. A change to a glyph can reach those that use it.
@@ -16288,6 +16298,10 @@ export class PatchSyncEngine {
             error,
             this._brokenScope
         );
+    }
+    /** True when a document of this font lost an update. */
+    get hasBrokenDocuments(): boolean {
+        return this._brokenScope.records.size > 0;
     }
     /** True when `documentId` tripped a gate in this font session. */
     isDocumentIdBroken(documentId: string): boolean {

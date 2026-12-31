@@ -1018,6 +1018,24 @@ neither does the message history a room sends when a socket connects:
 it goes to the collaboration log, which the History view lists as
 collaborator items.
 
+**A linked window takes over as main.** An edit relayed to main isn’t safe
+until the room has it. Each linked window keeps its own relayed updates and
+drops them when main’s `cloud-connection-status` lists their serials as
+`confirmed`, which main does only while no relay, persist or queued packet is
+under way and the room has every edit, and for each window only up to the
+first message that didn’t come. From 500 on, the kept updates are merged into
+one per document, or a few where one message would be too large. When main is missing or closing, the
+linked window writes the rest to the WAL (`storeUnconfirmedEdits`,
+`webapp/js/main-takeover.ts`). On “Make this the main window” it also collects
+the other linked windows’ updates (`hand-over-edits`), then reloads as main,
+and the normal session restore sends the rows. They are ordinary WAL rows with
+the original updates, so an edit the room has already is a no-op, and neither
+the stored data nor the room protocol differs. Each window appends the rows
+the log lacks, beside main and the other windows, so a row can stand before
+one it builds on, which the room would refuse. Loading the log
+(`CloudDurableWal.load`) therefore orders each document’s rows by what they
+build on (`webapp/js/cloud-wal-order.ts`), in memory only.
+
 | Path | Linked windows |
 | --- | --- |
 | Local sync | BC, multi-doc packets |

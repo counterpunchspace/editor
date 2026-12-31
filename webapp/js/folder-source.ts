@@ -596,6 +596,15 @@ export function describeUnread(unread: UnreadSourceFiles): string | null {
  * What a folder source holds on disk, as Counterpunch last read or wrote it:
  * a hash per file, plus the text of the few files the serializer needs.
  */
+/** A `FolderSourceState` as data, to send or store. */
+export type FolderSourceRecord = {
+    layout: FolderSourceLayout;
+    isOrigin: boolean;
+    unread: UnreadSourceFiles;
+    hashes: Record<string, string>;
+    layoutTexts: Record<string, string>;
+};
+
 export class FolderSourceState {
     readonly format: FolderSourceFormat;
     readonly layout: FolderSourceLayout;
@@ -615,6 +624,30 @@ export class FolderSourceState {
         for (const [relativePath, bytes] of Object.entries(entries)) {
             this.record(relativePath, bytes);
         }
+    }
+
+    static fromRecord(record: FolderSourceRecord): FolderSourceState {
+        const state = new FolderSourceState(record.layout, {});
+        state.isOrigin = record.isOrigin;
+        state.unread = record.unread;
+        state.hashes = new Map(Object.entries(record.hashes));
+        state.layoutTexts = new Map(Object.entries(record.layoutTexts));
+        return state;
+    }
+
+    toRecord(): FolderSourceRecord {
+        return {
+            layout: this.layout,
+            isOrigin: this.isOrigin,
+            unread: this.unread,
+            hashes: Object.fromEntries(this.hashes),
+            layoutTexts: Object.fromEntries(this.layoutTexts)
+        };
+    }
+
+    /** Nobody knows what the files held: each one counts as changed. */
+    forgetContents(): void {
+        for (const path of this.hashes.keys()) this.hashes.set(path, '');
     }
 
     /** A designspace project's UFOs changed, e.g. after saving a new one. */

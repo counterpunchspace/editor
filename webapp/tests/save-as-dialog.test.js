@@ -181,7 +181,7 @@ describe('Save As dialog destination probes', () => {
         });
 
         /** Save As to this computer, clicked. */
-        async function saveToDisk() {
+        async function saveToDisk(disk = {}) {
             const {
                 pluginRegistry
             } = require('../js/filesystem-plugins/registry');
@@ -192,7 +192,8 @@ describe('Save As dialog destination probes', () => {
                           getAdapter: () => ({}),
                           document: null,
                           attachDocument() {},
-                          detachDocument() {}
+                          detachDocument() {},
+                          ...disk
                       }
                     : null
             );
@@ -218,6 +219,32 @@ describe('Save As dialog destination probes', () => {
             document.querySelector('[data-go]').click();
             await settle();
             expect(window.showSaveFilePicker).toHaveBeenCalledTimes(1);
+        });
+
+        test('a failed save tells linked windows that the font is where it was', async () => {
+            const { flushPendingEdits } = require('../js/pending-edits');
+            const { messageToShow } = require('../js/missing-edits');
+            await flushPendingEdits().catch(messageToShow);
+            window.fontManager.currentFont.savesSettled = async () => {};
+            window.fontManager.currentFont.runExclusiveSave = async () => {
+                throw new Error('The disk is full.');
+            };
+            window.showSaveFilePicker = async () => ({
+                kind: 'file',
+                name: 'New.glyphs',
+                isSameEntry: async () => false,
+                getFile: async () => ({ size: 0 })
+            });
+            const events = [];
+            jest.spyOn(
+                window.windowSync,
+                'announceFontHome'
+            ).mockImplementation(() => events.push('announced'));
+            await saveToDisk({
+                document: { id: 'old', name: 'Old.glyphs' },
+                attachDocument: ({ name }) => events.push(name)
+            });
+            expect(events).toEqual(['New.glyphs', 'Old.glyphs', 'announced']);
         });
 
         test('found after the picker: says that the file is empty', async () => {

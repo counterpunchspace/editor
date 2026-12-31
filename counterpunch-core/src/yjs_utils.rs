@@ -997,6 +997,39 @@ mod tests {
     }
 
     #[test]
+    fn a_deletion_beyond_the_known_clocks_is_not_integrated() {
+        use yrs::{updates::decoder::Decode, Doc, Map, ReadTxn, StateVector, Transact, Update};
+        let apply = |doc: &Doc, update: &[u8]| {
+            doc.transact_mut()
+                .apply_update(Update::decode_v1(update).unwrap())
+        };
+        let source = Doc::with_client_id(1);
+        let map = source.get_or_insert_map("glyph");
+        let mut updates = Vec::new();
+        for n in 0..5 {
+            let before = source.transact().state_vector();
+            map.insert(&mut source.transact_mut(), format!("k{n}"), n);
+            updates.push(source.transact().encode_state_as_update_v1(&before));
+        }
+        map.remove(&mut source.transact_mut(), "k4");
+        let known = source.transact().state_vector();
+        let deletion = source.transact().encode_state_as_update_v1(&known);
+        let all = source
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        for held in 1..5 {
+            let copy = Doc::with_client_id(2);
+            for update in &updates[..held] {
+                apply(&copy, update);
+            }
+            assert!(!check_update_applied_on_doc(&copy, &deletion, false, false).unwrap());
+        }
+        let copy = Doc::with_client_id(2);
+        apply(&copy, &all);
+        assert!(check_update_applied_on_doc(&copy, &deletion, false, false).unwrap());
+    }
+
+    #[test]
     fn cw72_encode_state_as_update_v1_presized_matches_yrs_byte_for_byte() {
         use yrs::{Array, ArrayPrelim, MapPrelim, TextPrelim};
         let doc = Doc::with_client_id(77);

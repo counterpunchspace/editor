@@ -66,6 +66,10 @@ impl ClientBlockList {
         let (mut start, mut end) = block.clock_range();
         if start == clock {
             Some(right)
+        } else if clock > end {
+            // Counterpunch: a clock this copy doesn't have yet. The guess below
+            // would divide by zero or point behind the last block.
+            None
         } else {
             let mut mid = ((clock / end) * right as u32) as usize;
             while left <= right {

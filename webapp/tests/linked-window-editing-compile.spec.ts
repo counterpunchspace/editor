@@ -6,6 +6,13 @@ import {
 } from './helpers/snapshot-helper';
 import { rectLineNodes } from './helpers/babelfont-test-data';
 import { makeSeededRandom } from './helpers/seeded-random';
+import { moveGlyphNodeThroughModel } from './helpers/cloud-collab-e2e';
+import {
+    expectNodeX,
+    hangMain,
+    openReadyLinkedWindow,
+    takeOver
+} from './helpers/main-takeover';
 
 const A_DEPENDENT_GLYPHS = [
     'adieresis',
@@ -288,6 +295,20 @@ function makeAAdieresisTestFont(): string {
         names: { family_name: { dflt: 'LinkedCompileFuzzTest' } },
         features: { classes: {}, prefixes: {}, features: [] }
     });
+}
+
+async function moveNode(
+    page: Page,
+    glyphName: string,
+    deltaX: number
+): Promise<number> {
+    const { newX } = await moveGlyphNodeThroughModel(page, {
+        glyphName,
+        nodeIndex: 0,
+        deltaX,
+        label: `Move by ${deltaX}`
+    });
+    return newX;
 }
 
 async function loadTestFont(page: Page): Promise<void> {
@@ -2062,6 +2083,47 @@ test.describe('Linked window editing compile regression', () => {
             expect(await isHeld()).toBe(true);
             await linkedPage.close();
             await expect.poll(isHeld, { timeout: 20000 }).toBe(false);
+        } finally {
+            await context.close();
+        }
+    });
+
+    test('a linked window that becomes main keeps every unsaved edit and undoes them', async ({
+        browser
+    }) => {
+        test.setTimeout(180000);
+        const { context, mainPage, linkedPage } = await openLinkedEditingPair(
+            browser,
+            loadTestFont
+        );
+        try {
+            const secondLinked = await openReadyLinkedWindow(mainPage);
+            const inMain = await moveNode(mainPage, 'o', 5);
+            await expectNodeX(linkedPage, 'o', inMain);
+            await expectNodeX(secondLinked, 'o', inMain);
+            await hangMain(mainPage);
+            const inLinked = await moveNode(linkedPage, 'o', 7);
+            await expectNodeX(secondLinked, 'o', inLinked);
+            const inSecond = await moveNode(secondLinked, 'o', 11);
+            await expectNodeX(linkedPage, 'o', inSecond);
+            await expectNodeX(mainPage, 'o', inMain);
+
+            const secondClosed = secondLinked.waitForEvent('close');
+            await takeOver(mainPage, linkedPage);
+            await secondClosed;
+            await expectNodeX(linkedPage, 'o', inSecond);
+            expect(
+                await linkedPage.evaluate(() =>
+                    (window as any).saveButton.isDirty()
+                )
+            ).toBe(true);
+
+            const undo = () =>
+                linkedPage.evaluate(() => (window as any).changeBridge.undo());
+            await undo();
+            await expectNodeX(linkedPage, 'o', inLinked);
+            await undo();
+            await expectNodeX(linkedPage, 'o', inMain);
         } finally {
             await context.close();
         }

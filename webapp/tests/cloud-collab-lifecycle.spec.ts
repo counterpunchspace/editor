@@ -37,6 +37,16 @@ import {
     saveCurrentFontToCloud,
     waitForCloudLiveIdle
 } from './helpers/cloud-collab-e2e';
+import {
+    openInviteeOnAsset,
+    prepareOwnerCloudFont
+} from './helpers/cloud-collab-bootstrap';
+import {
+    expectNodeX,
+    hangMain,
+    openReadyLinkedWindow,
+    takeOver
+} from './helpers/main-takeover';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -364,6 +374,61 @@ test.describe('Cloud collab seed/load cancel and two-tab', () => {
         } finally {
             await ownerContext.close();
             await cleanupCloudCollabUsers(request, [emails.owner]);
+        }
+    });
+
+    test('a linked window that becomes main sends the edits main never got', async ({
+        browser,
+        request
+    }) => {
+        test.setTimeout(480000);
+        const runId = `takeover-${Date.now().toString(36)}`;
+        const { emails, ownerContext, ownerPage, assetId } =
+            await prepareOwnerCloudFont(
+                browser,
+                request,
+                runId,
+                `Fustat-takeover-${runId}`
+            );
+        try {
+            const linked = await openReadyLinkedWindow(ownerPage);
+            const second = await openReadyLinkedWindow(ownerPage);
+            const inMain = await nudgeGlyphNode(ownerPage, 'a', 5, 'In main');
+            await expectNodeX(linked, 'a', inMain.newX);
+            await expectNodeX(second, 'a', inMain.newX);
+            await waitForCloudLiveIdle(ownerPage, 60000);
+
+            await hangMain(ownerPage);
+            const inLinked = await nudgeGlyphNode(linked, 'a', 7, 'In linked');
+            await expectNodeX(second, 'a', inLinked.newX);
+            const inSecond = await nudgeGlyphNode(second, 'a', 11, 'In second');
+            await expectNodeX(linked, 'a', inSecond.newX);
+            await expectNodeX(ownerPage, 'a', inMain.newX);
+
+            await takeOver(ownerPage, linked);
+            await waitForOpenSessionReady(linked, assetId);
+            await expectNodeX(linked, 'a', inSecond.newX);
+            await waitForCloudLiveIdle(linked, 60000);
+
+            // The room has them: a window that shares nothing opens the font.
+            const { inviteeContext, inviteePage } = await openInviteeOnAsset(
+                browser,
+                request,
+                linked,
+                emails,
+                assetId
+            );
+            try {
+                await expectNodeX(inviteePage, 'a', inSecond.newX);
+            } finally {
+                await inviteeContext.close();
+            }
+        } finally {
+            await ownerContext.close();
+            await cleanupCloudCollabUsers(request, [
+                emails.owner,
+                emails.invitee
+            ]);
         }
     });
 

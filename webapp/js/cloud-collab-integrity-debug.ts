@@ -38,6 +38,7 @@ export function setCollabIntegritySnapshotProvider(
 }
 
 function installCollabIntegrityWindowApi(): void {
+    if (typeof window === 'undefined') return;
     const target = window as Window & {
         __collabIntegrity?: {
             snapshot: (glyphName?: string) => Record<string, unknown>;
