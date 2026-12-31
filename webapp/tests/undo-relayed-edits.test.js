@@ -1918,36 +1918,49 @@ describe('a glyph that came back', () => {
         }
     );
 
-    test('main undoes its deletion that a linked window’s edit lost to', () => {
-        const { main, linked, other } = openThree();
-        edit(other, (d) => {
-            d.anchors[0].x = 7;
-        });
-        receive(linked, deliver(other, main));
-        use(main);
-        main.model.removeGlyph('A');
-        const deletion = main.out.splice(0);
-        setWidth(linked, 508);
-        deliver(linked, main, FROM_LINKED);
-        receive(linked, deletion, FROM_MAIN);
-        correct(main, linked);
-        const items = Object.fromEntries(
-            main.engine
-                .getChangeLog()
-                .map((entry) => [
-                    entry.replayLimit === 'lost' ? 'lost' : 'deletion',
-                    entry.historyItemId
-                ])
-        );
-        expect(Object.keys(items).sort()).toEqual(['deletion', 'lost']);
-        expect(main.engine.whyItemStays(items.deletion)).toBeNull();
-        expect(main.engine.whyItemStays(items.lost)).toBeNull();
-        expect(main.engine.undo()).not.toBeNull();
-        expect(width(main)).toBe(500);
-        expect(stored(main).anchors[0].x).toBe(7);
-        deliver(main, linked, FROM_MAIN);
-        expect(width(linked)).toBe(500);
-    });
+    test.each([
+        ['nobody else edited', 100, () => {}],
+        [
+            'a collaborator edited',
+            7,
+            ({ main, linked, other }) => {
+                edit(other, (d) => {
+                    d.anchors[0].x = 7;
+                });
+                receive(linked, deliver(other, main));
+            }
+        ]
+    ])(
+        'main undoes its deletion that a linked window’s edit lost to: %s',
+        (_who, anchorX, before) => {
+            const windows = openThree();
+            const { main, linked } = windows;
+            before(windows);
+            use(main);
+            main.model.removeGlyph('A');
+            const deletion = main.out.splice(0);
+            setWidth(linked, 508);
+            deliver(linked, main, FROM_LINKED);
+            receive(linked, deletion, FROM_MAIN);
+            correct(main, linked);
+            const items = Object.fromEntries(
+                main.engine
+                    .getChangeLog()
+                    .map((entry) => [
+                        entry.replayLimit === 'lost' ? 'lost' : 'deletion',
+                        entry.historyItemId
+                    ])
+            );
+            expect(Object.keys(items).sort()).toEqual(['deletion', 'lost']);
+            expect(main.engine.whyItemStays(items.deletion)).toBeNull();
+            expect(main.engine.whyItemStays(items.lost)).toBeNull();
+            expect(main.engine.undo()).not.toBeNull();
+            expect(width(main)).toBe(500);
+            expect(stored(main).anchors[0].x).toBe(anchorX);
+            deliver(main, linked, FROM_MAIN);
+            expect(width(linked)).toBe(500);
+        }
+    );
 
     test('a linked window doesn’t undo while the glyph is put away', () => {
         const { main, linked } = openThree();
