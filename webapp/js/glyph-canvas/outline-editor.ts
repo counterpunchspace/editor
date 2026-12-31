@@ -4888,12 +4888,13 @@ export class OutlineEditor {
         places: number[],
         t: number
     ): number {
-        const index = places.findIndex((place) => Math.abs(place - t) < 1e-4);
-        return index < 0 &&
-            drag.penPointIndex !== null &&
-            places.length === drag.penPointCount
-            ? drag.penPointIndex
-            : index;
+        const isAt = (place: number) => Math.abs(place - t) < 1e-4;
+        const known =
+            places.length === drag.penPointCount ? drag.penPointIndex : null;
+        // Two points can share a place, so the one that was grabbed goes first.
+        if (known !== null && isAt(places[known])) return known;
+        const index = places.findIndex(isAt);
+        return index < 0 && known !== null ? known : index;
     }
     private handlePenPointDrag(e: MouseEvent): void {
         const drag = this.draggingPenPoint;

@@ -240,6 +240,22 @@ describe('a node’s pen point', () => {
             expect(mine()[1]).toEqual(point('b', SLID, 20));
         });
 
+        test('is the one that was grabbed when two share a place', async () => {
+            change((points) => (points[0].t = 0.6));
+            c.edit('n');
+            c.editor.hoveredPenPointHandle = null;
+            await c.drag([280, 10], [0, 10], {
+                hover: () => {
+                    c.editor.updateHoveredPenPointHandle();
+                    expect(c.editor.hoveredPenPointHandle).toMatchObject({
+                        penPointIndex: 1
+                    });
+                }
+            });
+            expect(mine()[0]).toEqual(point('a', 0.6, 10));
+            expect(mine()[1]).toEqual(point('b', 0.6, 40));
+        });
+
         test('keeps what a collaborator sets during the drag', async () => {
             await slide({
                 during: () => change((points) => (points[1].width = 25))
@@ -320,5 +336,41 @@ describe('a node’s pen point', () => {
             point('c', 1, 30)
         ]);
         expect(theirs()).toEqual(mine());
+    });
+});
+
+describe('the pen points of a node, through the model', () => {
+    const { read, point } = KINDS['a node'];
+    const START = [point('a', 0.2, 10), point('b', 0.6, 20), point('c', 1, 30)];
+    const list = (json) => read(json.shapes[0]);
+    const nodeOf = () => c.model('n').shapes[0].asPath().nodes[1];
+
+    test.each([
+        ['clears them all', (node) => node.clearPenPoints(), []],
+        [
+            'removes the last one left',
+            (node) => {
+                while (node.penPoints.length) node.removePenPoint(0);
+            },
+            []
+        ],
+        [
+            'takes a width away',
+            (node) => (node.penPoints[1].width = null),
+            [START[0], { t: 0.6 }, START[2]]
+        ]
+    ])('%s, and undo brings them back', (_what, change, expected) => {
+        open('a node');
+        c.engine.beginTransaction('Edit pen points', null, {
+            compileChangeSource: 'keyboard-outline',
+            compileEditType: null
+        });
+        change(nodeOf());
+        c.engine.endTransaction();
+        expect(list(c.mine('n'))).toEqual(expected);
+        expect(list(c.theirs('n'))).toEqual(expected);
+        expect(c.engine.undo('n', 'M1')).not.toBeNull();
+        expect(list(c.mine('n'))).toEqual(START);
+        expect(list(c.theirs('n'))).toEqual(START);
     });
 });

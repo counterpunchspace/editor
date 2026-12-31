@@ -2080,18 +2080,22 @@ function recordNodePenPointsChange(
         (fs): Record<string, unknown>[] | undefined =>
             fs?.[GLYPHS_USER_DATA_KEY]?.[PEN_POINTS_KEY]
     );
+    // A value that goes is removed: setting it to undefined writes nothing.
+    const record = (
+        at: (string | number)[],
+        was: unknown,
+        is: unknown
+    ): void => {
+        if (is === undefined) recordRemoveAndMarkDirty(at, was, node);
+        else recordPathChangeAndMarkDirty(at, was, cloneForHistory(is), node);
+    };
     if (!were || !are) {
-        recordPathChangeAndMarkDirty(
-            path,
-            before,
-            after && cloneForHistory(after),
-            node
-        );
+        record(path, before, after);
         return;
     }
     path.push(GLYPHS_USER_DATA_KEY, PEN_POINTS_KEY);
     if (were.length !== are.length || penPointsMoved(were, are)) {
-        recordPathChangeAndMarkDirty(path, were, cloneForHistory(are), node);
+        record(path, were, are);
         return;
     }
     for (const [place, point] of are.entries())
@@ -2100,12 +2104,7 @@ function recordNodePenPointsChange(
             ...Object.keys(point)
         ]))
             if (!isDeepEqual(were[place][key], point[key]))
-                recordPathChangeAndMarkDirty(
-                    [...path, place, key],
-                    were[place][key],
-                    point[key],
-                    node
-                );
+                record([...path, place, key], were[place][key], point[key]);
 }
 
 function recordDrawingShapesGeometryChange(
