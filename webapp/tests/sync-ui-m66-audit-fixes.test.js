@@ -373,6 +373,7 @@ describe('Cycle 66 SY-4: OutlineEditor 4 unguarded mutators checkOutlineWriteAll
                 {
                     isPath: () => true,
                     asPath: () => ({
+                        parent: () => null,
                         toJSON: () => ({ closed: true, nodes: [] })
                     })
                 }

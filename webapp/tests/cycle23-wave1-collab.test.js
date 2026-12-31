@@ -178,6 +178,9 @@ describe('Cycle 23 Wave 1 TS fixes', () => {
                 affectedGlyphNames: new Set()
             }),
             withSyncTransaction: (_label, fn) => fn(),
+            // The canvas copy goes into the model first; there is none here.
+            getCurrentDrawingDataFromStack: () => null,
+            resolveEditedDrawing: () => null,
             _syncCurrentGlyphToYDoc: syncToYDoc,
             getCommittedCompileMetadata: getMeta,
             glyphCanvas: {
