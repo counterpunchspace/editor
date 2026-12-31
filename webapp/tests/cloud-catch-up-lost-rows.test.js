@@ -326,3 +326,56 @@ describe('a collaborator’s row just before this window’s own', () => {
         expect(nodeX(mine, 'q1')).toBe(477);
     }, 30000);
 });
+
+describe('an unsent edit on top of one the glyph was loaded without', () => {
+    test('waits for the room’s rows and is then shown', async () => {
+        // Two tabs of one user. The second loads the glyph; then the first
+        // makes an edit the room takes, and one more that is still unsent
+        // when the second reads the shared write-ahead log. The feed has not
+        // named the taken edit yet.
+        const [first] = openPair(true);
+        const room = new GlyphRoom(first.engine.encodeDocumentState(GLYPH));
+        global.fetch = async (url, options) =>
+            url.includes('glyph') ? room.fetch(url, options) : json(404, {});
+        const taken = () => {
+            const [row] = first.out.splice(0);
+            room.append(row.update);
+            return row.message.glyphRevision;
+        };
+        edit(first, (drawing) => {
+            path(drawing, 'q').nodes[1].x = 470;
+        });
+        const revision = taken();
+        const second = openWindow('second', first.engine.encodeDocumentSet());
+        rememberLoadedDocumentLogCursor(second.engine, GLYPH, 2, 'test');
+        second.engine.applyGlyphRevisionFeed(
+            [{ glyphId: GLYPH.slice('glyph:'.length), revision }],
+            { initial: true }
+        );
+        edit(first, (drawing) => {
+            path(drawing, 'q').nodes[2].x = 520;
+        });
+        taken();
+        edit(first, (drawing) => {
+            path(drawing, 'q').nodes[1].x = 477;
+        });
+        const [unsent] = first.out.splice(0);
+        const wal = sessionFor(first);
+        await wal.persistOutgoingUpdate(
+            unsent.update,
+            unsent.message,
+            unsent.documentId
+        );
+        wal.disconnect();
+
+        const session = sessionFor(second);
+        // No sockets here: the barrier goes on to what comes over HTTP.
+        jest.spyOn(session, '_waitForLiveTransportSynced').mockResolvedValue();
+        await session._completeSessionReadyBarrier();
+
+        expect(second.engine.isDocumentIdBroken(GLYPH)).toBe(false);
+        expect(nodeX(second, 'q1')).toBe(477);
+        expect(nodeX(second, 'q2')).toBe(520);
+        expect(room.rows).toHaveLength(4);
+    }, 60000);
+});

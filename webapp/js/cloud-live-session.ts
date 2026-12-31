@@ -1564,6 +1564,14 @@ export class CloudLiveSession {
             const failures: Error[] = [];
             const failed: CatchUpBatchFailure[] = [];
             const resolveGlyphRevision = createMicrotaskRevisionLookup(bridge);
+            // A glyph with unsent rows is brought to the room's tail, also
+            // when it has the revision the feed names: a row can build on
+            // one the room took and the feed has not named yet.
+            const toTail = new Set(
+                pending
+                    .map((target) => target.documentId)
+                    .filter((documentId) => this._hasUnsentRows(documentId))
+            );
             const runCatchUp = async (
                 target: GlyphCatchUpTarget
             ): Promise<boolean> =>
@@ -1574,11 +1582,14 @@ export class CloudLiveSession {
                     websiteBaseUrl,
                     assetId,
                     documentId: target.documentId,
-                    expectedRevision: target.expectedRevision,
+                    expectedRevision: toTail.has(target.documentId)
+                        ? undefined
+                        : target.expectedRevision,
                     ...(target.forceBody ? { forceBody: true } : {}),
                     signal: this._abortSignal,
                     resolveExpectedRevision:
-                        options?.matchCoreRevision === false
+                        options?.matchCoreRevision === false ||
+                        toTail.has(target.documentId)
                             ? undefined
                             : () => {
                                   const glyphId = target.documentId.startsWith(
@@ -1631,11 +1642,14 @@ export class CloudLiveSession {
                     documentId
                 )?.applyUnsentRowsAwaitingRoomState?.();
                 try {
+                    // Only the room's tail makes a row that doesn't fit a
+                    // gap; a matching revision alone does not.
+                    const final = toTail.has(documentId);
                     this._applyWalRowsAwaitingState(documentId, {
-                        final: true,
+                        final,
                         stage: 'catch-up'
                     });
-                    this._caughtUpForWalReplay?.add(documentId);
+                    if (final) this._caughtUpForWalReplay?.add(documentId);
                 } catch (error) {
                     const failure =
                         error instanceof Error
@@ -4673,6 +4687,12 @@ export class CloudLiveSession {
                 error
             );
         }
+    }
+    private _hasUnsentRows(documentId: string): boolean {
+        return (
+            this._walRowsAwaitingState.has(documentId) ||
+            (this._wal.pendingCountFor?.(documentId) ?? 0) > 0
+        );
     }
     /** Unsent HTTP rows per glyph waiting for the glyph's room state. */
     walRowsAwaitingState(): Map<string, number> {
