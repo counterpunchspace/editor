@@ -820,6 +820,7 @@ export type PathDrawingUndoEntry = {
     pathIndex: number;
     drawingNodes: Array<{
         drawing: Drawing;
+        startId: string | undefined;
         nodes: Babelfont.Node[];
     }>;
     session: ActivePathDrawingSession | null;
@@ -8013,22 +8014,44 @@ export class OutlineEditor {
         const original = state.session.startedFromExistingPath
             ? (state.undoStack[0]?.drawingNodes ?? [])
             : null;
-        const targets = steps.drawingNodes.map(({ drawing, nodes }) => {
-            const liveDrawing = live(drawing);
-            if (!original) return { drawing: liveDrawing, nodes, path: null };
-            const before = original.find(
-                (entry) => entry.drawing.id === drawing.id
-            );
-            const path =
-                before &&
-                liveDrawing.paths.find(
+        const targets = steps.drawingNodes.map(
+            ({ drawing, startId, nodes }) => {
+                const liveDrawing = live(drawing);
+                // The rebuild leaves drawings alone that nobody else changed.
+                const kept = liveDrawing.paths.find(
                     (candidate) =>
-                        outline(candidate.nodes) === outline(before.nodes)
+                        candidate.nodes[0]?.id === startId &&
+                        outline(candidate.nodes) === outline(nodes)
                 );
-            return { drawing: liveDrawing, nodes, path };
-        });
+                if (kept || !original)
+                    return {
+                        drawing: liveDrawing,
+                        nodes,
+                        path: kept ?? null
+                    };
+                const before = original.find(
+                    (entry) => entry.drawing.id === drawing.id
+                );
+                const path =
+                    before &&
+                    liveDrawing.paths.find(
+                        (candidate) =>
+                            outline(candidate.nodes) === outline(before.nodes)
+                    );
+                return { drawing: liveDrawing, nodes, path };
+            }
+        );
+        const drop = (drawings: Drawing[]): void => {
+            for (const { id } of drawings)
+                if (id)
+                    window.patchSyncEngine?.restoreDrawingFromYDoc?.(
+                        glyph.name,
+                        id
+                    );
+        };
         if (targets.some(({ path }) => path === undefined)) {
             this.resetPathDrawingState();
+            drop(targets.map(({ drawing }) => drawing));
             recordCollabTrace('pen-steps-lost', [glyph.name], {
                 glyphName: glyph.name,
                 drawingId: this.getCurrentDrawingId()
@@ -8042,9 +8065,19 @@ export class OutlineEditor {
             for (const { drawing, nodes, path } of targets)
                 (path ?? drawing.addPath(false)).nodes = nodes;
         });
+        // A drawing whose outline no longer matches isn’t drawn in any more.
+        const [current, ...others] = targets.map(({ drawing }) => drawing);
+        const linked = new Set(
+            current?._getLinkedDrawings().map(({ id }) => id)
+        );
+        drop(others.filter(({ id }) => !linked.has(id)));
         for (const step of state.undoStack)
-            for (const entry of step.drawingNodes)
-                entry.drawing = live(entry.drawing);
+            step.drawingNodes = step.drawingNodes
+                .filter(
+                    ({ drawing: { id } }) =>
+                        id === current?.id || linked.has(id)
+                )
+                .map((entry) => ({ ...entry, drawing: live(entry.drawing) }));
         // Follows the contour to its new index.
         this.reloadCanvasForEdit();
     }
@@ -22584,15 +22617,13 @@ export class OutlineEditor {
         const currentDrawingModel = this.getCurrentDrawingModel();
         if (!currentDrawingModel) return null;
         const linkedDrawings = currentDrawingModel._getLinkedDrawings?.() || [];
-        const drawingNodes: Array<{
-            drawing: Drawing;
-            nodes: Babelfont.Node[];
-        }> = [];
+        const drawingNodes: PathDrawingUndoEntry['drawingNodes'] = [];
         for (const drawing of [currentDrawingModel, ...linkedDrawings]) {
             const path = drawing.paths?.[session.pathIndex];
             if (path) {
                 drawingNodes.push({
                     drawing,
+                    startId: path.nodes[0]?.id,
                     nodes: path.nodes.map((node: Babelfont.Node) =>
                         cloneBabelfontNode(node)
                     )
