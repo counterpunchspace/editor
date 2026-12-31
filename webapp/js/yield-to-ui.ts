@@ -38,3 +38,22 @@ export function waitForNextAnimationFrame(): Promise<void> {
         nextFrame(() => resolve());
     });
 }
+
+/**
+ * Lets every task that already waits run first, such as a worker’s reply or
+ * a message of another window. A hidden window throttles setTimeout to one
+ * call per second (per minute after a while); message events it does not.
+ */
+export function yieldToEventLoop(): Promise<void> {
+    if (typeof MessageChannel === 'undefined')
+        return new Promise((resolve) => setTimeout(resolve, 0));
+    return new Promise((resolve) => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => {
+            channel.port1.close();
+            channel.port2.close?.();
+            resolve();
+        };
+        channel.port2.postMessage(null);
+    });
+}
