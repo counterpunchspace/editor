@@ -10,6 +10,7 @@ const {
     closeWindows,
     commitDrawing,
     commitDrawings,
+    correct,
     deliver,
     drawingOf,
     edit,
@@ -20,6 +21,7 @@ const {
     use
 } = require('./helpers/structural-edits');
 
+const { Font } = require('../js/babelfont-model');
 const { getUndoReachabilityForContext } = require('../js/change-log');
 
 const BLOCKED = 'blocked:collaborator-edit';
@@ -1768,5 +1770,158 @@ describe.each(
                 }
             }
         );
+    });
+});
+
+/** A glyph that was put away or deleted, and is back under the same id. */
+describe('a glyph that came back', () => {
+    const setWidth = (win, width) =>
+        edit(win, (d) => {
+            d.width = width;
+        });
+    const width = (win) => stored(win)?.width;
+    const refresh = (win) => {
+        use(win);
+        win.model = Font.fromData(win.engine.getDocView());
+    };
+    function putAway(win) {
+        use(win);
+        expect(win.engine.unloadCleanGlyphDocuments([])).toContain('id-A');
+        expect(stored(win)).toBeUndefined();
+    }
+    function fetch(win, from) {
+        use(win);
+        win.engine.applyDocumentCatchUp(
+            'glyph:id-A',
+            from.engine.encodeDocumentState('glyph:id-A')
+        );
+        refresh(win);
+    }
+
+    test.each(['main', 'linked'])(
+        'an edit of the linked window is undone and redone in %s',
+        (name) => {
+            const windows = openThree();
+            const { main, linked, other } = windows;
+            putAway(main);
+            putAway(linked);
+            setWidth(other, 505);
+            other.out.length = 0;
+            fetch(main, other);
+            fetch(linked, other);
+            // Something near it that a collaborator changed while it is here.
+            edit(other, (d) => {
+                d.anchors[0].x = 7;
+            });
+            receive(linked, deliver(other, main));
+
+            setWidth(linked, 508);
+            deliver(linked, main, FROM_LINKED);
+            correct(main, linked);
+            expect(width(main)).toBe(508);
+            const win = windows[name];
+            expect(replay(win)).not.toBeNull();
+            expect(width(win)).toBe(505);
+            expect(replay(win, 'redo')).not.toBeNull();
+            expect(width(win)).toBe(508);
+            expect(win.problems).toEqual([]);
+        }
+    );
+
+    test('main undoes and redoes its own edit', () => {
+        const { main, other } = openThree();
+        putAway(main);
+        setWidth(other, 505);
+        other.out.length = 0;
+        fetch(main, other);
+        edit(other, (d) => {
+            path(d, 'q').nodes[1].x = 900;
+        });
+        deliver(other, main);
+        commitDrawing(main, (json) => {
+            json.width = 508;
+            contourQ(json).nodes[2].x = 1;
+        });
+        expect(replay(main)).not.toBeNull();
+        expect(width(main)).toBe(505);
+        expect(node(main, 'q1').x).toBe(900);
+        expect(replay(main, 'redo')).not.toBeNull();
+        expect(width(main)).toBe(508);
+        expect(main.problems).toEqual([]);
+    });
+
+    test.each(['main', 'linked'])(
+        'an edit after the deletion was undone is undone and redone, by %s',
+        (author) => {
+            const windows = openThree();
+            const { main, linked, other } = windows;
+            use(main);
+            main.model.removeGlyph('A');
+            expect(stored(main)).toBeUndefined();
+            main.engine.undo(undefined, undefined, undefined, 'font');
+            refresh(main);
+            expect(width(main)).toBe(500);
+            const packets = main.out.splice(0);
+            receive(linked, packets, FROM_MAIN);
+            receive(other, packets);
+            refresh(linked);
+            refresh(other);
+            edit(other, (d) => {
+                d.anchors[0].x = 7;
+            });
+            receive(linked, deliver(other, main));
+
+            setWidth(windows[author], 508);
+            if (author === 'linked') deliver(linked, main, FROM_LINKED);
+            expect(replay(main)).not.toBeNull();
+            expect(width(main)).toBe(500);
+            expect(replay(main, 'redo')).not.toBeNull();
+            expect(width(main)).toBe(508);
+            expect(main.problems).toEqual([]);
+        }
+    );
+
+    test.each([
+        ['width', (d) => (d.width = 508)],
+        ['codepoint', (_d, win) => (win.model.findGlyph('A').codepoints = [66])]
+    ])(
+        'an edit of its %s is lost when a collaborator deleted it',
+        (_what, change) => {
+            const { main, linked, other } = openThree();
+            use(other);
+            other.model.removeGlyph('A');
+            const deletion = deliver(other, main);
+            edit(linked, (d) => change(d, linked));
+            deliver(linked, main, FROM_LINKED);
+            receive(linked, deletion);
+            expect(
+                main.engine
+                    .getChangeLog()
+                    .every(({ replayLimit }) => replayLimit === 'lost')
+            ).toBe(true);
+        }
+    );
+
+    test('a linked window doesn’t undo while the glyph is put away', () => {
+        const { main, linked } = openThree();
+        setWidth(linked, 508);
+        deliver(linked, main, FROM_LINKED);
+        use(linked);
+        // Its own edit keeps the glyph loaded; losing it takes force.
+        expect(linked.engine.unloadCleanGlyphDocuments([])).not.toContain(
+            'id-A'
+        );
+        jest.spyOn(
+            linked.engine,
+            '_glyphHasRetainedLocalState'
+        ).mockReturnValue(false);
+        putAway(linked);
+        expect(replay(linked)).toBeNull();
+        expect(linked.problems).toEqual(['blocked:document-not-loaded']);
+        fetch(linked, main);
+        expect(replay(linked)).not.toBeNull();
+        expect(width(linked)).toBe(500);
+        deliver(linked, main, FROM_LINKED);
+        expect(width(main)).toBe(500);
     });
 });

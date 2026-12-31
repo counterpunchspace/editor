@@ -439,6 +439,7 @@ module.exports = {
     closeWindows,
     commitDrawing,
     commitDrawings,
+    correct,
     compacted,
     correct,
     deliver,

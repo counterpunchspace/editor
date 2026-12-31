@@ -10666,8 +10666,10 @@ export class PatchSyncEngine {
                               !!name &&
                               (this._retiredGlyphIdByName.get(name) ===
                                   glyphId ||
-                                  this._removedGlyphNameById.get(glyphId) ===
-                                      name)
+                                  (this._glyphNameById.get(glyphId) ??
+                                      this._removedGlyphNameById.get(
+                                          glyphId
+                                      )) === name)
                           );
                       })
                     : [];
@@ -15821,9 +15823,11 @@ export class PatchSyncEngine {
     ): unknown {
         const glyphId = documentId && glyphIdFromDocumentId(documentId);
         if (!glyphId) return this.getYValue(path);
-        const glyph = this._removedGlyphNameById.has(glyphId)
-            ? undefined
-            : this._docForId(documentId)?.getMap('glyph');
+        // Deleting a glyph empties its document.
+        const glyph =
+            this._readGlyphStoredName(glyphId) === null
+                ? undefined
+                : this._docForId(documentId)?.getMap('glyph');
         return glyph && path.length > 2
             ? getYPath(glyph, path.slice(2))
             : glyph;
