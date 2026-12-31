@@ -14,6 +14,7 @@ import {
     messageToShow,
     noteFontLacksEdits
 } from './missing-edits';
+import type { OpenedFont } from './font-manager';
 import type { LinkedEditsArrival } from './window-sync';
 
 /**
@@ -431,6 +432,27 @@ function commitOwnPendingEditsNow(): boolean {
     );
 }
 
+const CLOUD_SEND_WAIT_MS = 2000;
+
+/**
+ * A connected cloud font sends each edit at once, so what it still has to
+ * send right after a save or an edit is gone in a moment. Offline, or when
+ * the cloud doesn’t answer, the caller asks the user.
+ */
+async function waitForCloudSends(font: OpenedFont): Promise<void> {
+    if (!font.isCloudBacked()) return;
+    const deadline = performance.now() + CLOUD_SEND_WAIT_MS;
+    while (
+        window.fontManager?.currentFont === font &&
+        window.fontManager.hasUnsyncedChanges(font) &&
+        ['connected', 'syncing'].includes(
+            window.cloudPlugin?.connectionStatus ?? ''
+        ) &&
+        performance.now() < deadline
+    )
+        await new Promise((resolve) => setTimeout(resolve, 25));
+}
+
 /**
  * Before the current font is replaced: offer to save its changes. Resolves
  * true only when nothing would be lost, or the user chose to lose it.
@@ -448,6 +470,7 @@ export async function mayReplaceCurrentFont(): Promise<boolean> {
     isMissingEdits ||= lacksEditsOfLinkedWindows();
     const manager = window.fontManager;
     const font = manager?.currentFont;
+    if (font && !isMissingEdits) await waitForCloudSends(font);
     if (!font || !(isMissingEdits || manager.hasUnsyncedChanges?.(font)))
         return true;
     const choice = await showUnsavedChangesDialog(font.name || 'Untitled');

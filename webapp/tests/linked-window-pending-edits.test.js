@@ -91,6 +91,7 @@ describe('CT-91: text typed in a linked window', () => {
             path: '/Mine.ufo',
             folderSource: {},
             documentState: freshState(),
+            isCloudBacked: () => false,
             sourcePlugin: { getId: () => 'disk', getIcon: () => '' },
             syncJsonFromModel() {},
             save: () =>

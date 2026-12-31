@@ -380,6 +380,51 @@ describe('PM-15: replacing the current font', () => {
     });
 });
 
+describe('CT-140: replacing a cloud font that is still sending', () => {
+    let status;
+
+    beforeEach(() => {
+        status = 'syncing';
+        const font = dirtyFont({ isCloudBacked: () => true });
+        useFont(font);
+        window.cloudPlugin = {
+            get connectionStatus() {
+                return status;
+            }
+        };
+    });
+
+    afterEach(() => {
+        delete window.cloudPlugin;
+    });
+
+    const dialog = () => document.querySelector('[data-action="discard"]');
+
+    test('waits for the edit on its way instead of asking', async () => {
+        const allowed = pendingEdits.mayReplaceCurrentFont();
+        await settle();
+        expect(dialog()).toBeNull();
+        window.fontManager.currentFont.documentState.matchSource();
+        expect(await allowed).toBe(true);
+        expect(dialog()).toBeNull();
+    });
+
+    test.each([
+        ['at once when offline', 'disconnected', 0],
+        ['after a moment when the cloud doesn’t answer', 'syncing', 2000]
+    ])('asks %s', async (_when, connection, delay) => {
+        status = connection;
+        const start = performance.now();
+        const allowed = pendingEdits.mayReplaceCurrentFont();
+        while (!dialog()) await settle();
+        const waited = performance.now() - start;
+        expect(waited).toBeGreaterThanOrEqual(delay);
+        if (!delay) expect(waited).toBeLessThan(1000);
+        dialog().click();
+        expect(await allowed).toBe(true);
+    });
+});
+
 describe('PM-15: Save As says how it ended', () => {
     let saveCurrentFontAs;
     let showSaveAsDialog;
