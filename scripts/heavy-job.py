@@ -5,7 +5,8 @@ First come, first served, at low priority, with 2 Jest workers and 2 cargo jobs.
 
 A waiting Rust job may go ahead of the queue when it uses the target folder of
 the Rust job that just ran, at most twice in a row, so builds are reused.
-Tickets of dead processes are ignored, never deleted.
+Tickets of dead processes are ignored, never deleted, also when a later
+process has the same pid.
 """
 import os, re, signal, subprocess, sys, time
 
@@ -23,6 +24,19 @@ def alive(pid):
         return False
     except PermissionError:
         return True
+
+
+def holds(pid, path):
+    """Whether the process that wrote path still runs, not a later one that got its pid."""
+    if not alive(pid):
+        return False
+    r = subprocess.run(["ps", "-o", "lstart=", "-p", pid], capture_output=True, text=True,
+                       env=dict(os.environ, LC_ALL="C"))
+    try:
+        started = time.mktime(time.strptime(r.stdout.strip()))
+        return started <= os.lstat(path).st_mtime + 2
+    except (ValueError, OSError):
+        return alive(pid)
 
 
 def read(path):
@@ -50,7 +64,7 @@ def release(lock, pid):
 
 def tickets():
     names = [n for n in os.listdir(Q) if re.fullmatch(r"\d+-\d+", n)]
-    return sorted(n for n in names if alive(n.split("-")[1]))
+    return sorted(n for n in names if holds(n.split("-")[1], os.path.join(Q, n)))
 
 
 def my_turn(ticket):
@@ -104,7 +118,7 @@ def main():
                 got = []
                 for lock in LOCKS:
                     who = owner(lock)
-                    if who and not alive(who):
+                    if who and not holds(who, lock):
                         release(lock, who)
                     try:
                         os.symlink(ME, lock)

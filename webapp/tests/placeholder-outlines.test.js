@@ -4,6 +4,7 @@ const { Font } = require('../js/babelfont-model');
 const { open_font_file } = require('../wasm-dist/babelfont_fontc_web');
 import {
     buildPlaceholderPath,
+    glyphMayNeedPlaceholder,
     paintPlaceholderGlyph,
     placeholderCcmpParts,
     placeholderContoursForReference,
@@ -243,5 +244,108 @@ describe('Fustat edieresis placeholder', () => {
 
         delete window.currentFontModel;
         delete window.glyphCanvas;
+    });
+
+    test('an edit reads only the edited glyph’s placeholder status again', () => {
+        const node = (x, y) => ({ x, y, nodetype: 'Line' });
+        const layer = (shapes) => ({
+            id: 'light',
+            width: 500,
+            master: { type: 'DefaultForMaster', master: 'light' },
+            shapes
+        });
+        const square = {
+            nodes: [node(0, 0), node(100, 0), node(100, 100)],
+            closed: true
+        };
+        const font = Font.fromData({
+            upm: 1000,
+            axes: [],
+            masters: [{ id: 'light', name: { dflt: 'Light' }, location: {} }],
+            glyphs: [
+                {
+                    name: 'a',
+                    codepoints: [97],
+                    category: 'Base',
+                    exported: true,
+                    layers: [layer([square])]
+                },
+                {
+                    name: 'b',
+                    codepoints: [98],
+                    category: 'Base',
+                    exported: true,
+                    layers: [layer([])]
+                }
+            ],
+            features: { classes: {}, prefixes: {}, features: [] }
+        });
+        window.currentFontModel = font;
+        window.glyphCanvas = { textRunEditor: { selectedStationId: 'light' } };
+        expect(glyphMayNeedPlaceholder('a')).toBe(false);
+        expect(glyphMayNeedPlaceholder('b')).toBe(true);
+
+        const read = jest.spyOn(font, 'findGlyph');
+        const drawing = font.findGlyph('b').drawings[0];
+        drawing.width = 510;
+        read.mockClear();
+        expect(glyphMayNeedPlaceholder('a')).toBe(false);
+        expect(read).not.toHaveBeenCalled();
+        expect(glyphMayNeedPlaceholder('b')).toBe(true);
+        expect(read).toHaveBeenCalledTimes(1);
+
+        // Ink drawn or removed shows at once, also without a selected glyph.
+        drawing.addPath(true).appendNode(0, 0, 'Line');
+        expect(glyphMayNeedPlaceholder('b')).toBe(false);
+        drawing.removeShape(0);
+        expect(glyphMayNeedPlaceholder('b')).toBe(true);
+        read.mockRestore();
+    });
+
+    test('a glyph composed by ccmp follows the feature code', () => {
+        const glyph = (name, codepoints) => ({
+            name,
+            codepoints,
+            category: 'Base',
+            exported: true,
+            layers: [
+                {
+                    id: 'light',
+                    width: 500,
+                    master: { type: 'DefaultForMaster', master: 'light' },
+                    shapes: []
+                }
+            ]
+        });
+        const font = Font.fromData({
+            upm: 1000,
+            axes: [],
+            masters: [{ id: 'light', name: { dflt: 'Light' }, location: {} }],
+            glyphs: [glyph('shell', []), glyph('one', []), glyph('two', [])],
+            features: { classes: {}, prefixes: {}, features: [] }
+        });
+        window.currentFontModel = font;
+        window.glyphCanvas = { textRunEditor: { selectedStationId: 'light' } };
+        expect(glyphMayNeedPlaceholder('shell')).toBe(false);
+        font.features = {
+            classes: {},
+            prefixes: {},
+            features: [
+                [
+                    'ccmp',
+                    {
+                        code: 'sub shell by one two;',
+                        automatic: true,
+                        format_specific: {
+                            'com.counterpunch.generator': {
+                                generator: 'space.counterpunch.ccmp',
+                                block: 'decomposition'
+                            }
+                        }
+                    }
+                ]
+            ]
+        };
+        expect(glyphMayNeedPlaceholder('shell')).toBe(true);
     });
 });

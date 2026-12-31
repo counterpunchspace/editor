@@ -82,7 +82,8 @@ import {
     getRustDocHandle,
     getRustDocRevision,
     getRustDocGlyphRevision,
-    getRustDocTopologyRevision
+    getRustDocTopologyRevision,
+    writeStoredDrawing
 } from '../rust-doc-store';
 import { recordLiveTextDiagnostic } from '../live-text-diagnostics';
 import {
@@ -26992,7 +26993,11 @@ export class OutlineEditor {
                         );
                     }
                     this.writeFromCanvas(() => {
-                        storedDrawings[storedDrawingIndex] = serializedDrawing;
+                        writeStoredDrawing(
+                            storedDrawings,
+                            storedDrawingIndex,
+                            serializedDrawing
+                        );
                     });
                     modelDrawing?.invalidateContentCaches?.();
                     drawingSnapshots.push({

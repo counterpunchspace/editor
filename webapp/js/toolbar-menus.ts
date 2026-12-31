@@ -44,6 +44,8 @@ import { isTourKeyEventAllowed } from './tour-spotlight';
 
 const console = new Logger('ToolbarMenus');
 
+const LANGUAGE_DOT_EDIT_DELAY_MS = 250;
+
 type ToolbarMenuItem = {
     label: string;
     icon: string;
@@ -811,7 +813,16 @@ function initToolbarMenus(): void {
         window.addEventListener('fontInteractiveReady', scheduleRefresh);
         window.addEventListener('fontModelReady', scheduleRefresh);
         window.addEventListener('fontLoaded', scheduleRefresh);
-        window.addEventListener('glyphChanged', scheduleRefresh);
+        // After an edit the report waits until editing pauses, so it doesn’t
+        // delay the canvas.
+        let editRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+        window.addEventListener('glyphChanged', () => {
+            if (editRefreshTimer !== null) clearTimeout(editRefreshTimer);
+            editRefreshTimer = setTimeout(() => {
+                editRefreshTimer = null;
+                scheduleRefresh();
+            }, LANGUAGE_DOT_EDIT_DELAY_MS);
+        });
         scheduleRefresh();
     }
     createToolbarMenu(

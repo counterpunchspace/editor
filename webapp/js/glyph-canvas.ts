@@ -13932,7 +13932,13 @@ function setupFontLoadingListener() {
                     timelineMark('canvas.editingFontCompiled.fontApplied');
                     const prevSuppressCursorPanel =
                         gc._suppressCursorMovedPropertyPanelUpdate;
-                    if (deferPropertiesUiUpdate)
+                    // Every one of these updates the properties itself, after
+                    // the paint.
+                    if (
+                        deferPropertiesUiUpdate ||
+                        deferredCommittedSidebearingRender ||
+                        deferredIdleViewLock
+                    )
                         gc._suppressCursorMovedPropertyPanelUpdate = true;
                     try {
                         forceShapeWithAnchors(false);

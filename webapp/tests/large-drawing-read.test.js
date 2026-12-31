@@ -13,20 +13,22 @@ const { getRustDocBackend } = require('../js/rust-doc-store');
 const ENTRY = 'x'.repeat(2048);
 const ENTRIES = 600;
 
-/** Every text the font data returned while `run` ran, largest first. */
-async function readsDuring(run) {
+/** Every text that went out of or into the font data while `run` ran. */
+async function textsDuring(run) {
     const backend = getRustDocBackend();
-    const reads = [];
+    const texts = [];
     const spies = Object.keys(backend)
         .filter(
             (name) => /^doc_/.test(name) && typeof backend[name] === 'function'
         )
         .map((name) => {
-            const read = backend[name];
+            const call = backend[name];
             return jest.spyOn(backend, name).mockImplementation((...args) => {
-                const result = read(...args);
-                if (typeof result === 'string')
-                    reads.push({ name, path: args[1], size: result.length });
+                const result = call(...args);
+                for (const text of [...args, result]) {
+                    if (typeof text === 'string')
+                        texts.push({ name, path: args[1], size: text.length });
+                }
                 return result;
             });
         });
@@ -35,10 +37,10 @@ async function readsDuring(run) {
     } finally {
         spies.forEach((spy) => spy.mockRestore());
     }
-    return reads.sort((a, b) => b.size - a.size);
+    return texts;
 }
 
-test('an edit of a drawing with a very large format_specific reads it in parts', async () => {
+function openLarge() {
     jest.spyOn(console, 'log').mockImplementation(() => {});
     const c = openCanvasWithPeer([
         glyph('n', 110, {
@@ -48,10 +50,17 @@ test('an edit of a drawing with a very large format_specific reads it in parts',
             )
         })
     ]);
+    c.edit('n');
+    c.editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
+    return c;
+}
+
+const isLarge = ({ size }) => size > 100_000;
+
+test('an edit of a drawing with a very large format_specific reads and writes it in parts', async () => {
+    const c = openLarge();
     try {
-        c.edit('n');
-        c.editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
-        const reads = await readsDuring(async () => {
+        const texts = await textsDuring(async () => {
             await c.press('ArrowRight');
             await c.editor.flushPendingKeyboardPreviewCommit();
         });
@@ -59,14 +68,8 @@ test('an edit of a drawing with a very large format_specific reads it in parts',
         expect(Object.keys(c.theirs('n').format_specific)).toHaveLength(
             ENTRIES
         );
-        expect(reads.length).toBeGreaterThan(0);
-        // Writing the whole drawing back reads its `format_specific` once per
-        // write (PM-46); nothing else may.
-        const large = reads.filter(({ size }) => size > 100_000);
-        expect(
-            large.filter(({ path }) => !path.endsWith('"format_specific"]'))
-        ).toEqual([]);
-        expect(large.length).toBeLessThanOrEqual(2);
+        expect(texts.length).toBeGreaterThan(0);
+        expect(texts.filter(isLarge)).toEqual([]);
     } finally {
         c.close();
     }
