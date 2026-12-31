@@ -1,5 +1,10 @@
 import { PEN_POINTS_KEY } from './path-stroke';
-import { isPenPointAt } from './pen-point-keys';
+import {
+    isKeyOfPlace,
+    isPenPointAt,
+    penPointKeys,
+    penPointKeyWith
+} from './pen-point-keys';
 import { isRecord as isPlainRecord } from './type-guards';
 import {
     getPathSegments,
@@ -304,22 +309,93 @@ export function nameShapeItemsByIds(
     );
 }
 
+type PathEntry = Parameters<typeof conflictTouchPathsForEntry>[0] & {
+    itemIds?: (string | null)[];
+};
+
+/**
+ * The keys that an entry’s write gave pen points of a node instead of others,
+ * with the list they are in, named by ids.
+ */
+function movedPenPoints(entry: PathEntry): {
+    list: string;
+    moves: [string | null, string | null][];
+} | null {
+    const path = String(entry.path || '');
+    if (!path.includes(PEN_POINTS_KEY)) return null;
+    const { itemIds = [] } = entry;
+    const [before, after] = (['undo', 'redo'] as const).map((direction) =>
+        historyReplayValue(entry as ChangeLogEntry, direction)
+    );
+    const list = historyPathSegments(nameShapeItemsByIds(path, itemIds));
+    if (isPenPointList(path)) {
+        if (!Array.isArray(before) || !Array.isArray(after)) return null;
+        const [were, are] = [before, after].map(penPointKeys);
+        return were.length === are.length
+            ? {
+                  list: joinPathWithGlyphSeparator(list),
+                  moves: were.map((key, place) => [key, are[place]])
+              }
+            : null;
+    }
+    const key = itemIds[itemIds.length - 1] ?? null;
+    const moved = penPointKeyWith(historyPathSegments(path), key, after);
+    return moved === key
+        ? null
+        : {
+              list: joinPathWithGlyphSeparator(list.slice(0, -2)),
+              moves: [[key, moved]]
+          };
+}
+
+/**
+ * The ids of an entry of a node’s pen point, once for each place that point
+ * has had: it goes by its place, and what a collaborator changed in it after
+ * it moved is noted under the new one.
+ */
+function itemIdsSince(
+    entry: PathEntry,
+    itemIds: (string | null)[],
+    since: () => readonly PathEntry[]
+): (string | null)[][] {
+    const segments = historyPathSegments(String(entry.path || ''));
+    const at = segments.findIndex((_, place) => isPenPointAt(segments, place));
+    const key = itemIds[itemIds.length - 1];
+    if (at < 0 || !key || !isKeyOfPlace(key)) return [itemIds];
+    const list = joinPathWithGlyphSeparator(
+        historyPathSegments(
+            nameShapeItemsByIds(String(entry.path), itemIds)
+        ).slice(0, at)
+    );
+    const keys = new Set<string>([key]);
+    for (const later of [entry, ...since()]) {
+        const moved = movedPenPoints(later);
+        if (moved?.list !== list) continue;
+        for (const [was, is] of moved.moves)
+            if (was && is && (keys.has(was) || keys.has(is)))
+                keys.add(was).add(is);
+    }
+    return [...keys].map((name) => [...itemIds.slice(0, -1), name]);
+}
+
 /**
  * `conflictTouchPathsForEntry`, with shapes and nodes named by their stored
  * ids, to compare an edit with what collaborators changed. They can have the
  * same item at another place: a drawing’s structure is one value, so theirs
- * can bring back a contour that was removed before the edit.
+ * can bring back a contour that was removed before the edit. `since` gives
+ * what was logged from the edit on.
  */
 export function conflictPathsByIdsForEntry(
-    entry: Parameters<typeof conflictTouchPathsForEntry>[0] & {
-        itemIds?: (string | null)[];
-    }
+    entry: PathEntry,
+    since: () => readonly PathEntry[]
 ): string[] {
     const paths = conflictTouchPathsForEntry(entry);
     const { itemIds } = entry;
-    return itemIds
-        ? paths.map((path) => nameShapeItemsByIds(path, itemIds))
-        : paths;
+    if (!itemIds) return paths;
+    const names = itemIdsSince(entry, itemIds, since);
+    return paths.flatMap((path) =>
+        names.map((ids) => nameShapeItemsByIds(path, ids))
+    );
 }
 
 /**

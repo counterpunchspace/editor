@@ -25201,8 +25201,11 @@ export class PatchSyncEngine {
             );
             return true;
         }
+        const since = () => this._changeLog.slice(Math.min(...item.entrySeqs));
         const matchesPath = createHistoryPathOverlapMatcher(
-            eligibleEntries.flatMap(conflictPathsByIdsForEntry)
+            eligibleEntries.flatMap((entry) =>
+                conflictPathsByIdsForEntry(entry, since)
+            )
         );
         for (let i = this._collaboratorTouches.length - 1; i >= 0; i -= 1) {
             const touch = this._collaboratorTouches[i];

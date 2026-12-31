@@ -404,6 +404,26 @@ describe.each(Object.keys(PEN_POINTS))('the pen points of %s', (kind) => {
         expectRefused(linked);
     });
 
+    test('undo of an insertion keeps what it didn’t know of another', () => {
+        const { main, linked, other } = openPen();
+        change(other, (list) => {
+            list[1].angle = 60;
+        });
+        const theirs = deliver(other, main);
+        insertFirst(linked);
+        deliver(linked, main, FROM_LINKED);
+        receive(linked, theirs);
+        expect(penPoints(main)[2].angle).toBe(60);
+        expect(replay(main)).not.toBeNull();
+        expect(penPoints(main)[1]).toEqual({
+            ...point('b', 0.6, 20),
+            angle: 60
+        });
+        expect(replay(main, 'redo')).not.toBeNull();
+        expect(widths(main)).toEqual([70, 10, 20, 30]);
+        expect(penPoints(main)[2].angle).toBe(60);
+    });
+
     test('points that share a place for a while can be undone', () => {
         const { main } = openPen();
         const steps = [
