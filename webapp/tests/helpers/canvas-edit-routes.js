@@ -772,5 +772,6 @@ module.exports = {
     openRoute,
     runRoute,
     shown,
+    storeWithOffset,
     theirEdits
 };
