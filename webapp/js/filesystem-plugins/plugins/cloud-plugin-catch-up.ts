@@ -3,6 +3,7 @@
  */
 import type {
     CommittedChangeListener,
+    GlyphRevisionSyncWatermark,
     PatchSyncEngine
 } from '../../patch-sync-engine';
 import { getPathSegments, type ChangeLogEntry } from '../../change-log';
@@ -190,6 +191,15 @@ type CatchUpTarget = {
     forceBody?: boolean;
 };
 
+/**
+ * The revisions known when a catch-up of a glyph no revision named began.
+ * One that arrives while it runs may not be in the room’s answer.
+ */
+const revisionsKnownAtStart = new WeakMap<
+    CatchUpTarget,
+    GlyphRevisionSyncWatermark
+>();
+
 function settleTarget(
     host: CloudPluginCatchUpHost,
     bridge: PatchSyncEngine,
@@ -203,6 +213,30 @@ function settleTarget(
             target.expectedRevision,
             options
         );
+    } else if (
+        !target.expectedRevision &&
+        typeof bridge.captureGlyphRevisionSyncWatermark === 'function'
+    ) {
+        // Only what was known at the start is noted as fetched. A revision
+        // still held for its commit’s other glyphs would never be fetched.
+        const watermark = revisionsKnownAtStart.get(target) ?? {
+            awaiting: [],
+            held: []
+        };
+        const held = bridge
+            .captureGlyphRevisionSyncWatermark(glyphId)
+            .held.filter((revision) => !watermark.held.includes(revision));
+        if (held.length)
+            traceCatchUpGlyphs(
+                'catch-up-before-held-revision',
+                bridge,
+                [glyphId],
+                {
+                    document: target.documentId,
+                    held
+                }
+            );
+        bridge.noteGlyphRevisionFetched?.(glyphId, undefined, { watermark });
     } else {
         bridge.noteGlyphRevisionFetched?.(glyphId, target.expectedRevision);
     }
@@ -733,6 +767,12 @@ export const cloudPluginCatchUpMethods = {
                 });
             }
             bridge.noteGlyphCatchUpInFlight?.(target.documentId, true);
+            if (!target.expectedRevision) {
+                const watermark = bridge.captureGlyphRevisionSyncWatermark?.(
+                    target.documentId.slice('glyph:'.length)
+                );
+                if (watermark) revisionsKnownAtStart.set(target, watermark);
+            }
         }
         // Documents brought to the room's tail: they hold the expected
         // write even when a concurrent writer's stamp won.

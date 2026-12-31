@@ -158,6 +158,7 @@ Do it in the same change. Never hand-edit generated docs.
     - `glyph-unload-kept-catch-up`: a glyph left the working set but stays loaded because its catch-up is still running.
     - `working-set-add`: catch-up fetched a glyph outside the sparse working set and added it, so the next pass doesn’t unload it again (`cloud-plugin-catch-up.ts`).
     - `catch-up-waits-for-rows`: no revision names a write yet, so catch-up waits for the glyph’s rows or the font-core update instead of retrying.
+    - `catch-up-before-held-revision`: a catch-up finished while a revision that arrived after it began was still held for its commit’s other glyphs; the glyph is fetched again when it is released (`cloud-plugin-catch-up.ts`).
     - `socket-close`: a room socket closed, with code, reason, whether it was clean and synced, and the last applied log id (`cloud-adapter.ts`).
     - `socket-close-requested`: the client asked a socket to close, with its reason (`disconnect`, `browser-offline`, `browser-online`, `superseded-socket` for the older of two overlapping connects, `undurable-update`, `document-not-loaded` and the room’s refusals).
     - `session-ready-barrier`: the live session waits for every transport to sync before it reports ready, on open or reconnect (`cloud-live-session.ts`).

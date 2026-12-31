@@ -21,14 +21,12 @@ Object.defineProperty(global, 'crypto', {
 const {
     GLYPH,
     closeWindows,
-    compacted,
     edit,
     openPair,
     openWindow,
     path,
     stored
 } = require('./helpers/structural-edits');
-const { PatchSyncEngine } = require('../js/patch-sync-engine');
 const { CloudLiveSession } = require('../js/cloud-live-session');
 const {
     loadedDocumentLogCursor,
@@ -36,8 +34,8 @@ const {
     resetGlyphLogCursors
 } = require('../js/cloud-adapter-support');
 const {
-    cloudPluginCatchUpMethods
-} = require('../js/filesystem-plugins/plugins/cloud-plugin-catch-up');
+    CloudPlugin
+} = require('../js/filesystem-plugins/plugins/cloud-plugin');
 const Y = require('../js/rust-yrs');
 
 global.structuredClone ??= (value) =>
@@ -252,4 +250,55 @@ describe('a collaborator’s row between the parts of this window’s edit', () 
         },
         30000
     );
+});
+
+describe('a collaborator’s change of several glyphs while the glyph loads', () => {
+    const GLYPH_ID = GLYPH.slice('glyph:'.length);
+    const settled = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+    test.each([
+        ['mine wins', true],
+        ['theirs wins', false]
+    ])('is fetched (%s)', async (_title, mineWins) => {
+        const [theirs] = openPair(!mineWins);
+        const documents = theirs.engine.encodeDocumentSet();
+        const room = new GlyphRoom(theirs.engine.encodeDocumentState(GLYPH));
+        global.fetch = (url, options) => room.fetch(url, options);
+        const mine = openWindow(
+            'mine',
+            documents.filter(({ documentId }) => documentId !== GLYPH)
+        );
+        expect(mine.engine.hasResidentGlyphDocument(GLYPH)).toBe(false);
+        const session = sessionFor(mine);
+        const plugin = new CloudPlugin('https://editor.example');
+        plugin._liveSession = session;
+        plugin._startTrackingActiveAssetSize('asset-1', mine.engine);
+        plugin._liveSession = session;
+        mine.engine.applyGlyphRevisionFeed([], { initial: true });
+
+        // The room answers with the glyph as it is; then a collaborator’s
+        // change of this glyph and another one is stored. The feed names this
+        // glyph first, so its revision is held for the other’s.
+        let feed = null;
+        room.onGet = async () => {
+            if (feed) return null;
+            const before = room.state();
+            for (const update of moveNode(theirs, 1, 477)) room.append(update);
+            feed = [
+                { glyphId: GLYPH_ID, revision: 'B:5/5-6' },
+                { glyphId: 'id-other', revision: 'B:6/5-6' }
+            ];
+            mine.engine.applyGlyphRevisionFeed([feed[0]]);
+            return before;
+        };
+        plugin._enqueueGlyphCatchUp([GLYPH_ID], { includeUnloaded: true });
+        await settled();
+        expect(mine.engine.hasResidentGlyphDocument(GLYPH)).toBe(true);
+        expect(nodeX(mine, 'q1')).toBe(450);
+
+        mine.engine.applyGlyphRevisionFeed([feed[1]]);
+        await settled();
+        plugin._stopTrackingActiveAssetSize();
+        expect(nodeX(mine, 'q1')).toBe(477);
+    });
 });
