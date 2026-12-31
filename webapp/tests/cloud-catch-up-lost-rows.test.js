@@ -355,6 +355,52 @@ describe('a collaborator’s row just before this window’s own', () => {
         expect(gets).toBeGreaterThanOrEqual(8);
         expect(nodeX(mine, 'q1')).toBe(477);
     }, 30000);
+
+    test('is fetched when a reconnect settles the glyph while a retry waits', async () => {
+        const [mine, theirs] = openPair(true);
+        const room = new GlyphRoom(mine.engine.encodeDocumentState(GLYPH));
+        const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const fetchRoom = async (url, options) =>
+            String(url).includes('glyph')
+                ? room.fetch(url, options)
+                : json(404, {});
+        global.fetch = fetchRoom;
+        rememberLoadedDocumentLogCursor(mine.engine, GLYPH, 1, 'test');
+        const session = sessionFor(mine);
+        jest.spyOn(session, '_waitForLiveTransportSynced').mockResolvedValue();
+        let gets = 0;
+        room.onGet = async () =>
+            (gets += 1) <= 8 ? json(503, { error: 'busy' }) : null;
+        for (const update of moveNode(theirs, 1, 460)) room.append(update);
+        moveNode(mine, 2, 520);
+        await session.flushPendingHttpPublishes();
+        while (gets < 8) await pause(20);
+        await pause(30); // The next try waits a second now.
+
+        // The reconnect reads the log, and its answer takes a while.
+        let release = null;
+        global.fetch = async (url, options) => {
+            const answered = await fetchRoom(url, options);
+            if (
+                options?.method !== 'POST' &&
+                String(url).includes('glyph') &&
+                !release
+            )
+                await new Promise((resolve) => (release = resolve));
+            return answered;
+        };
+        const reconnect = session._catchUpLiveSubsetAndDeps({}).catch(() => {});
+        while (!release) await pause(5);
+        for (const update of moveNode(theirs, 1, 477)) room.append(update);
+        moveNode(mine, 3, 410);
+        await session.flushPendingHttpPublishes();
+        release();
+        await reconnect;
+        const until = Date.now() + 10000;
+        while (nodeX(mine, 'q1') !== 477 && Date.now() < until) await pause(50);
+
+        expect(nodeX(mine, 'q1')).toBe(477);
+    }, 60000);
 });
 
 describe('an unsent edit on top of one the glyph was loaded without', () => {

@@ -3522,7 +3522,12 @@ export class CloudLiveSession {
                 if (
                     !(await this._sleep(delayMs)) ||
                     this._isSessionHalted() ||
-                    !this._httpPublishedGlyphIdsNeedingCatchUp.has(documentId)
+                    // Another catch-up settled the glyph. It may have read
+                    // the log before a row that asked for one more run.
+                    (!this._httpPublishedGlyphIdsNeedingCatchUp.has(
+                        documentId
+                    ) &&
+                        !this._fetchingRowsBeforeOwn.get(documentId))
                 )
                     return;
             }
