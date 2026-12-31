@@ -100,6 +100,7 @@ import type { ChangeLogEntry } from './change-log';
 import { FontDocumentState, type SaveTicket } from './font-document-state';
 import { compilationPlan, type CompileEditStamp } from './edit-intent';
 import { jsonToYDoc, fromYDrawing, getYPath } from './change-bridge-ydoc';
+import { fromYDrawingWithoutFormatSpecific } from './yjs-prelim';
 import {
     describeRestingDrawingViolation,
     omitRestingDrawingRuntimeKeys,
@@ -6929,7 +6930,14 @@ class FontManager {
                 target.layerId
             );
             if (drawingValue === undefined || drawingValue === null) continue;
-            const drawingJson = fromYDrawing(drawingValue);
+            // The check doesn’t look at `format_specific`, which can be megabytes.
+            const drawingJson =
+                drawingValue instanceof Y.Map
+                    ? fromYDrawingWithoutFormatSpecific(
+                          drawingValue,
+                          fromYDrawing
+                      )
+                    : fromYDrawing(drawingValue);
             if (
                 !drawingJson ||
                 typeof drawingJson !== 'object' ||

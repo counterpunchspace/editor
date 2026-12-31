@@ -74,3 +74,29 @@ test('an edit of a drawing with a very large format_specific reads and writes it
         c.close();
     }
 });
+
+test('the check before an update goes to the compiler leaves a very large format_specific out', () => {
+    const c = openLarge();
+    const fontManager = require('../js/font-manager').default;
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const backend = getRustDocBackend();
+    const whole = jest.spyOn(backend, 'yrs_map_from_ydrawing');
+    try {
+        const id = 'M1';
+        const check = () =>
+            fontManager.workerDrawingTargetsAreResting([
+                { glyphName: 'n', layerId: id }
+            ]);
+        expect(check()).toBe(true);
+        c.engine
+            .getYValue(['glyphs', 'n', 'layers', id])
+            .set('width', 'not a number');
+        expect(check()).toBe(false);
+        expect(whole).not.toHaveBeenCalled();
+        expect(errors).toHaveBeenCalledTimes(1);
+    } finally {
+        whole.mockRestore();
+        errors.mockRestore();
+        c.close();
+    }
+});
