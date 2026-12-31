@@ -1191,8 +1191,7 @@ export class WindowSync {
         let problem: string | undefined;
         try {
             await this._commitLastEdits();
-            const assetId = this._cloudAssetId();
-            if (assetId) await this._storeUnconfirmedEdits(assetId);
+            await this._storeUnconfirmedEdits();
         } catch (error) {
             problem = messageToShow(error);
         }
@@ -1206,9 +1205,8 @@ export class WindowSync {
     private async _keepFontForReload(
         answers: readonly EditsHandedOverMsg[]
     ): Promise<string | null> {
-        const assetId = this._cloudAssetId();
-        if (assetId) {
-            await this._storeUnconfirmedEdits(assetId);
+        if (this._cloudAssetId()) {
+            await this._storeUnconfirmedEdits();
             return null;
         }
         if (this._hasFont()) return storeFontHandover(this._bridge);
@@ -1218,12 +1216,31 @@ export class WindowSync {
             );
         return null;
     }
-    private _storeUnconfirmedEdits(assetId: string): Promise<void> {
-        return storeUnconfirmedEdits(
-            assetId,
-            this._unconfirmedEdits,
-            this._bridge
-        );
+    /** A cloud font’s next session sends them, in whichever window it is. */
+    private async _storeUnconfirmedEdits(): Promise<void> {
+        const assetId = this._cloudAssetId();
+        if (assetId)
+            await storeUnconfirmedEdits(
+                assetId,
+                this._unconfirmedEdits,
+                this._bridge
+            );
+    }
+    /**
+     * Main is gone or goes: keep what it may lack, whether or not a window
+     * takes over. Returns undefined when there is nothing to wait for.
+     */
+    private _keepLastEdits(): Promise<void> | undefined {
+        const isWriting = commitPendingEditsNow();
+        this._flushOutboundBroadcast();
+        const isStoring = this._cloudAssetId() && this._unconfirmedEdits.length;
+        if (!isWriting && !isStoring) return undefined;
+        return (isWriting ? this._commitLastEdits() : Promise.resolve())
+            .then(() => this._storeUnconfirmedEdits())
+            .catch((error: unknown) => {
+                // A window that takes over tries again, and says so.
+                console.warn('Keeping the last edits failed', error);
+            });
     }
     private _hasFont(): boolean {
         return (
@@ -1276,7 +1293,7 @@ export class WindowSync {
         if (handoverId) url.searchParams.set(HANDOVER_QUERY_PARAM, handoverId);
         const assetId = this._cloudAssetId();
         // Main saved the font to the cloud after this window opened it.
-        if (assetId) url.searchParams.set('file', `cloud:///${assetId}`);
+        if (assetId) url.searchParams.set('file', `cloud://${assetId}`);
         url.searchParams.delete('linked');
         url.searchParams.delete('sync');
         url.searchParams.delete(SYNC_CHANNEL_QUERY_PARAM);
@@ -3432,6 +3449,7 @@ export class WindowSync {
                 break;
             case 'main-detached':
                 if (window.windowRole?.isLinkedWindow?.() !== true) return;
+                void this._keepLastEdits();
                 this._releaseMainLivenessTimersAndWatch();
                 this._mainLiveness = { kind: 'linked-detached' };
                 this._setLinkedReadOnly(true);
@@ -3463,9 +3481,16 @@ export class WindowSync {
             case 'edits-handed-over':
                 this._noteHandedOver(msg.windowId, msg);
                 break;
-            case 'main-window-closing':
-                this._notifyMainWindowClosing();
+            case 'main-window-closing': {
+                const isKept =
+                    window.windowRole?.isLinkedWindow?.() === true
+                        ? this._keepLastEdits()
+                        : undefined;
+                if (isKept)
+                    void isKept.then(() => this._notifyMainWindowClosing());
+                else this._notifyMainWindowClosing();
                 break;
+            }
             case 'cloud-connection-status':
                 window.cloudPlugin?.applyRelayedConnectionState?.(msg.state);
                 if (msg.confirmed) {
@@ -3991,16 +4016,10 @@ export class WindowSync {
             this._mainLiveness.kind === 'linked-detached'
         )
             return;
-        // Edits still in a field count as made with main: what can’t go in
-        // now goes in before the read-only state refuses it.
-        if (
-            this._mainLiveness.kind === 'linked-alive' &&
-            commitPendingEditsNow()
-        )
-            void this._commitLastEdits().catch((error: unknown) => {
-                // Whoever takes over runs into it again, and says so.
-                console.warn('Committing the last edits failed', error);
-            });
+        // What waits in a field goes into the font before the read-only state
+        // refuses it.
+        if (this._mainLiveness.kind === 'linked-alive')
+            void this._keepLastEdits();
         const prev = this._mainLiveness;
         let lockWatch: AbortController | null = null;
         let pingTimer: ReturnType<typeof setInterval> | null = null;

@@ -21,6 +21,8 @@ const { WindowSync } = require('../js/window-sync');
 const { CloudDurableWal } = require('../js/cloud-durable-wal');
 const { applyUnsentRowsInOrder } = require('../js/cloud-adapter-wal-restore');
 const { trackPendingCommit } = require('../js/pending-edits');
+const { loadFontHandover } = require('../js/main-takeover');
+const { readFontHandover } = require('../js/font-handover');
 
 const MAIN = {
     sessionId: 'takeover',
@@ -345,6 +347,101 @@ describe('taking over a cloud font', () => {
         const after = await roomAfterTakeover(room);
         expect(widths(after.room).a).toBe(410);
         after.room.destroy();
+    });
+});
+
+describe('main goes away without a takeover', () => {
+    let room;
+
+    beforeEach(() => {
+        assetId = `asset-${testCount}`;
+        window.cloudPlugin = {
+            activeAssetId: assetId,
+            applyRelayedConnectionState: () => {}
+        };
+        window.fontManager = {
+            currentFont: { path: assetId, isCloudBacked: () => true }
+        };
+        room = main.engine.encodeDocumentSet();
+    });
+
+    const isStored = async () => {
+        const after = await roomAfterTakeover(room);
+        const { a } = widths(after.room);
+        after.room.destroy();
+        return a === 410;
+    };
+
+    test('main reloads: a linked window closes only once the edits main never got are stored', async () => {
+        const linked = openWindow('linked');
+        const stored = [];
+        linked.sync.onMainWindowClosing(() => stored.push(isStored()));
+        main.ignores = true;
+        setWidth(linked.engine, 'a', 410);
+        await settle();
+        main.sync._send({ type: 'main-window-closing' });
+        await until(() => stored.length);
+        expect(await stored[0]).toBe(true);
+    });
+
+    test('main crashes: the edits it never got are stored though nobody takes over', async () => {
+        const linked = openWindow('linked');
+        main.ignores = true;
+        setWidth(linked.engine, 'a', 410);
+        await crashMain(linked);
+        await settle(50);
+        expect(await isStored()).toBe(true);
+        expect(linked.reload).not.toHaveBeenCalled();
+    });
+
+    test('a linked window closed right after an edit: main gets it and passes it on', async () => {
+        const linked = openWindow('linked');
+        const relay = jest.spyOn(main.engine, 'relayPeerPacketToCloud');
+        setWidth(linked.engine, 'a', 410);
+        linked.sync.announceClose();
+        linked.sync._channel.close();
+        await until(() => widths(main.engine).a === 410);
+        expect(relay).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('taking over a font that isn’t in the cloud', () => {
+    test('keeps the whole font, with the last edits of every window', async () => {
+        window.cloudPlugin = undefined;
+        window.fontManager = {
+            currentFont: { path: '/A.babelfont', isCloudBacked: () => false }
+        };
+        setWidth(main.engine, 'a', 410);
+        const linked = openWindow('linked');
+        const other = openWindow('other');
+        main.ignores = true;
+        setWidth(linked.engine, 'b', 420);
+        await settle();
+        let finish;
+        trackPendingCommit(
+            new Promise((resolve) => {
+                finish = resolve;
+            }).then(() => setWidth(other.engine, 'c', 430))
+        );
+        await crashMain(linked, other);
+        linked.sync.claimMainWindow();
+        await settle();
+        finish();
+        await until(() => linked.reload.mock.calls.length);
+
+        const [handoverId] = linked.reload.mock.calls[0];
+        window.history.replaceState(null, '', `/?handover=${handoverId}`);
+        const handover = await loadFontHandover();
+        window.history.replaceState(null, '', '/');
+        const { fontData } = readFontHandover(handover);
+        expect(
+            fontData.glyphs.map(({ name, layers }) => [name, layers[0].width])
+        ).toEqual([
+            ['a', 410],
+            ['b', 420],
+            ['c', 430]
+        ]);
+        expect(handover.changeLog).toHaveLength(3);
     });
 });
 

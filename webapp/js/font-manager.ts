@@ -184,6 +184,7 @@ import {
     normalizeManagedPath
 } from './managed-file-events';
 import { recordCollabTrace } from './collab-trace';
+import { finishFontHandover } from './main-takeover';
 import tippy, { Instance as TippyInstance } from 'tippy.js';
 import 'tippy.js/dist/tippy.css';
 import { getTheme } from './tippy-utils';
@@ -9041,11 +9042,23 @@ window.addEventListener('fontLoaded', async (event: Event) => {
                     detail.directoryHandle
                 );
             }
-            const sourceSnapshot = (
-                detail as { sourceSnapshot?: SourceSnapshot }
-            ).sourceSnapshot;
-            if (sourceSnapshot && fontManager!.currentFont)
-                applySourceSnapshot(fontManager!.currentFont, sourceSnapshot);
+        }
+        const { sourceSnapshot, handoverId } = detail as {
+            sourceSnapshot?: SourceSnapshot;
+            handoverId?: string;
+        };
+        if (sourceSnapshot && fontManager!.currentFont)
+            applySourceSnapshot(fontManager!.currentFont, sourceSnapshot);
+        if (handoverId && fontManager!.currentFont) {
+            // Its file lacks at least one change, and nobody knows which.
+            fontManager!.currentFont.documentState.noteChange();
+            void finishFontHandover(handoverId).catch((error: unknown) => {
+                console.warn(
+                    '[FontManager]',
+                    'Removing the handed-over font from storage failed:',
+                    error
+                );
+            });
         }
         if (!isActiveOpenSession(openSessionId)) return;
         emitOpenLifecycle(openSessionId, 'loadFontComplete', {

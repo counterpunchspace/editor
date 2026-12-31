@@ -3816,7 +3816,9 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         }
     ).localSparseBootstrap;
     if (localSparseBootstrap) {
-        bridge.seedFontDepsFromIndex(localSparseBootstrap.fontDeps);
+        // Handed-over documents have the edges, those of unsaved edits too.
+        if (!hasBootstrapDocuments)
+            bridge.seedFontDepsFromIndex(localSparseBootstrap.fontDeps);
         bridge.beginSparseWorkingSet(localSparseBootstrap.workingGlyphIds);
     } else if (sparseWorkingGlyphIds)
         bridge.beginSparseWorkingSet(sparseWorkingGlyphIds);

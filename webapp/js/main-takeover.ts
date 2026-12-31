@@ -115,6 +115,34 @@ async function run<T>(
     }
 }
 
+/**
+ * A window numbers its history items from 1, so their ids say which one only
+ * together with the window. The new main starts from 1 again.
+ */
+function nameWindowsInHistory(
+    entries: readonly ChangeLogEntry[]
+): ChangeLogEntry[] {
+    const latest = new Map<string, string>();
+    const rename = (entry: ChangeLogEntry): ChangeLogEntry => {
+        const { historyItemId, targetHistoryItemId } = entry;
+        const id = historyItemId.includes(':')
+            ? historyItemId
+            : `${entry.windowId}:${historyItemId}`;
+        const target =
+            targetHistoryItemId &&
+            (latest.get(targetHistoryItemId) ?? targetHistoryItemId);
+        latest.set(historyItemId, id);
+        return {
+            ...entry,
+            historyItemId: id,
+            targetHistoryItemId: target,
+            semanticChangeLogEntries:
+                entry.semanticChangeLogEntries?.map(rename)
+        };
+    };
+    return entries.map(rename);
+}
+
 /** Keep the whole font as this window has it. Returns the handover’s id. */
 export async function storeFontHandover(
     bridge: PatchSyncEngine
@@ -122,7 +150,9 @@ export async function storeFontHandover(
     const handover: FontHandover = {
         id: crypto.randomUUID(),
         documents: bridge.encodeDocumentSet(),
-        changeLog: unwrapRustDocProxiesForStructuredClone(bridge.getChangeLog())
+        changeLog: unwrapRustDocProxiesForStructuredClone(
+            nameWindowsInHistory(bridge.getChangeLog())
+        )
     };
     await run('readwrite', (store) => store.put(handover));
     recordCollabTrace('main-takeover-font-stored', [], {

@@ -71,6 +71,10 @@ import {
 import { reloadLinkedEditorWindows } from './window-buttons';
 import { isLinkedPeerSnapshotSearch } from './window-sync';
 import { readUrlState, updateUrlState } from './url-state';
+import { fontHandoverDetail, readFontHandover } from './font-handover';
+import { loadFontHandover, type FontHandover } from './main-takeover';
+import { diskDocumentIdFromPath } from './font-windows/disk-documents';
+import { getDiskDocument } from './font-windows/document-store';
 import { TOUR_FUSTAT_PATH, TOUR_SAMPLE_TEXT } from './tour-slides';
 export function shouldHandleOpenPathBeforeEditorReady(
     pluginId: string,
@@ -410,6 +414,14 @@ export function syncEditorFileStateFromCurrentFont(): void {
     syncEditorFileState(createFileUri(pluginId, path), 'file_opened');
 }
 
+/** Whether the page’s URL names this font, in whichever way it is written. */
+function isFontOfUrl(pluginId: string, path: string): boolean {
+    const uri = readUrlState()
+        .file?.replace(/^(\w+):\/+/, '$1://')
+        .replace(/^memory:\/\/user\//, 'memory://');
+    return uri === createFileUri(pluginId, path);
+}
+
 /**
  * Parse a file URI into plugin ID and path. Accepts canonical two-slash URIs
  * (`pluginId://path`), legacy three-slash URIs (`pluginId:///path`), legacy
@@ -571,6 +583,35 @@ function finishHandledOpenPath(
     timelineSpanEnd(openSpan);
 }
 
+/**
+ * Open the font that this window kept before it reloaded as main, without
+ * the file at `path`: saving it asks where to. False when parts of the font
+ * are only in that file.
+ */
+function openHandoverWithoutFile(handover: FontHandover, path: string) {
+    const font = readFontHandover(handover);
+    if (!font.isComplete) return false;
+    window.dispatchEvent(
+        new CustomEvent('fontLoaded', {
+            detail: {
+                path: path.split('/').pop(),
+                sourcePlugin:
+                    pluginRegistry.get('disk') ?? pluginRegistry.get('memory'),
+                ...fontHandoverDetail(handover, font)
+            }
+        })
+    );
+    return true;
+}
+
+/** The same for a font that was never saved, or whose file is forgotten. */
+async function openHandoverWithoutDocument(path: string): Promise<boolean> {
+    const id = diskDocumentIdFromPath(path);
+    if (id && (await getDiskDocument(id))) return false;
+    const handover = await loadFontHandover();
+    return !!handover && openHandoverWithoutFile(handover, path);
+}
+
 async function openFont(
     path: string,
     fileHandle?: FileSystemFileHandle,
@@ -587,9 +628,12 @@ async function openFont(
     beginLoadingCursor();
     const openSpan = timelineSpanStart('font.open');
     timelineMark('font.open.requested');
+    let handover: FontHandover | null = null;
 
     try {
         const sourcePluginId = sourcePlugin.getId();
+        if (isFontOfUrl(sourcePluginId, path))
+            handover = await loadFontHandover();
         const shouldHandleOpenPathEarly = shouldHandleOpenPathBeforeEditorReady(
             sourcePluginId,
             path
@@ -794,6 +838,13 @@ async function openFont(
                     path: path,
                     babelfontJson: babelfontJson,
                     ...(localSparse ? { localSparse } : undefined),
+                    ...(handover
+                        ? fontHandoverDetail(
+                              handover,
+                              readFontHandover(handover),
+                              localSparse
+                          )
+                        : undefined),
                     sourcePlugin,
                     fileHandle: actualFileHandle,
                     directoryHandle: directoryHandle,
@@ -822,6 +873,12 @@ async function openFont(
         endLoadingCursor();
         if (error instanceof GitHubRateLimitError) {
             throw error;
+        }
+        if (handover && openHandoverWithoutFile(handover, path)) {
+            showNotice(
+                `The font’s file couldn’t be opened (${getErrorMessage(error)}). This is the font as your windows had it: save it to a new file.`
+            );
+            return;
         }
         alert(`Error opening font: ${getErrorMessage(error)}`);
     }
@@ -1324,6 +1381,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             if (pluginId === 'disk' && fontPath) {
+                if (await openHandoverWithoutDocument(fontPath)) return;
                 await openDiskDocumentFromUrl(fontPath, openFont);
                 return;
             }
