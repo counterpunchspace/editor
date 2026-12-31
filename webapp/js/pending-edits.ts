@@ -14,6 +14,7 @@ import {
     messageToShow,
     noteFontLacksEdits
 } from './missing-edits';
+import type { OpenedFont } from './font-manager';
 import type { LinkedEditsArrival } from './window-sync';
 
 /**
@@ -431,11 +432,8 @@ function commitOwnPendingEditsNow(): boolean {
     );
 }
 
-/**
- * Before the current font is replaced: offer to save its changes. Resolves
- * true only when nothing would be lost, or the user chose to lose it.
- */
-export async function mayReplaceCurrentFont(): Promise<boolean> {
+/** Commit what is still being typed or moved; whether edits are missing. */
+async function commitOrReportMissing(): Promise<boolean> {
     let isMissingEdits = false;
     try {
         await flushPendingEdits();
@@ -445,9 +443,49 @@ export async function mayReplaceCurrentFont(): Promise<boolean> {
         showNotice(`Not every change is in the font: ${messageToShow(error)}`);
     }
     // Known to be missing, but they could still come: ask all the same.
-    isMissingEdits ||= lacksEditsOfLinkedWindows();
+    return isMissingEdits || lacksEditsOfLinkedWindows();
+}
+
+const CLOUD_SEND_WAIT_MS = 2000;
+
+/**
+ * A connected cloud font sends each edit at once, so what it still has to
+ * send right after a save or an edit is gone in a moment. Offline, or when
+ * the cloud doesn’t answer, the caller asks the user.
+ */
+async function waitForCloudSends(font: OpenedFont): Promise<void> {
+    const deadline = performance.now() + CLOUD_SEND_WAIT_MS;
+    while (
+        window.fontManager?.currentFont === font &&
+        window.fontManager.hasUnsyncedChanges(font) &&
+        ['connected', 'syncing'].includes(
+            window.cloudPlugin?.connectionStatus ?? ''
+        ) &&
+        performance.now() < deadline
+    )
+        await new Promise((resolve) => setTimeout(resolve, 25));
+}
+
+/**
+ * Before the current font is replaced: offer to save its changes. Resolves
+ * true only when nothing would be lost, or the user chose to lose it.
+ */
+export async function mayReplaceCurrentFont(): Promise<boolean> {
+    let isMissingEdits = await commitOrReportMissing();
     const manager = window.fontManager;
     const font = manager?.currentFont;
+    if (
+        font?.isCloudBacked?.() &&
+        !isMissingEdits &&
+        manager.hasUnsyncedChanges?.(font)
+    ) {
+        await waitForCloudSends(font);
+        // The user could go on meanwhile: open another font, or begin an
+        // edit that isn’t in the font yet.
+        if (manager.currentFont !== font) return false;
+        isMissingEdits = await commitOrReportMissing();
+        if (manager.currentFont !== font) return false;
+    }
     if (!font || !(isMissingEdits || manager.hasUnsyncedChanges?.(font)))
         return true;
     const choice = await showUnsavedChangesDialog(font.name || 'Untitled');
