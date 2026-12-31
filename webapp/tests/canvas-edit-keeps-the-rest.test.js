@@ -221,6 +221,23 @@ describe('in a drawing with a stored offset', () => {
     });
 });
 
+test('typing the first left sidebearing again takes the offset back', async () => {
+    c = await openRoute({});
+    const outlines = () =>
+        ['M1', 'M2'].map((id) => clone(shown(c.mine('n', id))));
+    const type = async (value) => {
+        await c.canvas.commitPropertyPanelValue('left', value);
+        await c.canvas.flushPendingPropertyEdits();
+    };
+    const before = outlines();
+    await type('150');
+    expect(c.mine('n').offset).toBe(130);
+    await type('20');
+    expect(outlines()).toEqual(before);
+    expect(c.theirs('n')).toEqual(c.mine('n'));
+    expect(c.model('n').toJSON().offset ?? 0).toBe(c.mine('n').offset ?? 0);
+});
+
 describe('after a collaborator’s edit the canvas doesn’t show yet', () => {
     testRoutes('unseen', ROUTES, async (route) => {
         const run = await alone(route);

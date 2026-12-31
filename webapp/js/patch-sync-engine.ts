@@ -13905,6 +13905,14 @@ export class PatchSyncEngine {
             yDrawingJson,
             yDrawingMap instanceof Y.Map ? yDrawingMap : null
         );
+        // A whole drawing leaves out an offset of zero; the stored one would
+        // stay and move the outline.
+        if (
+            !drawingJson[DRAWING_OFFSET_KEY] &&
+            storageDrawingJson[DRAWING_OFFSET_KEY] &&
+            this._isCompleteDrawingSnapshot(drawingJson)
+        )
+            storageDrawingJson[DRAWING_OFFSET_KEY] = 0;
         if (
             options.authoritativeOptionalDrawingFields !== undefined &&
             yDrawingJson &&
