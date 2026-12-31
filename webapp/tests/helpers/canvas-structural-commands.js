@@ -111,8 +111,11 @@ const glyphs = () => {
     return [n, dot];
 };
 
-function openStructuralCanvas(options = {}) {
-    const c = openCanvasWithPeer(glyphs(), {
+/** `decorate` may add to the glyphs before they are opened. */
+function openStructuralCanvas({ decorate, ...options } = {}) {
+    const list = glyphs();
+    decorate?.(list);
+    const c = openCanvasWithPeer(list, {
         stations: ['M1', 'M2'],
         ...options
     });
@@ -157,6 +160,8 @@ async function remove(c, selection) {
 }
 async function onSegment(c, shapeIndex, segment, run) {
     const { Drawing } = require('../../js/babelfont-model');
+    // Brings a canvas that is behind in step; a real pointer hovers again.
+    const edit = c.editor.beginCanvasEdit();
     const shape = c.editor.getCurrentDrawingDataFromStack().shapes[shapeIndex];
     const descriptor = Drawing.getPathSegmentDescriptors(shape)[segment];
     c.editor.hoveredAddPointPreview = {
@@ -165,7 +170,7 @@ async function onSegment(c, shapeIndex, segment, run) {
         segmentId: descriptor.segmentId,
         t: 0.5
     };
-    await run(c.editor.beginCanvasEdit(), {
+    await run(edit, {
         shapeIndex,
         pathIndex: pathIndexOf(c, shapeIndex),
         descriptor
@@ -184,7 +189,11 @@ const insertPoint = (c, shapeIndex, segment) =>
         c.editor.commitHoveredAddPointPreview(edit)
     );
 const decompose = (c, shapeIndex) => {
-    c.editor.canvasContextMenuTarget = { shapeIndex, isComponent: true };
+    c.editor.canvasContextMenuTarget = {
+        shapeIndex,
+        nodeIndex: null,
+        isComponent: true
+    };
     return c.editor.handleCanvasContextMenuAction('decompose-component');
 };
 const connect = (c, [fromShape, fromEdge], [toShape, toEdge]) => {
@@ -480,6 +489,8 @@ const COMMANDS = [
     },
     {
         name: 'expand a stroke',
+        // The stroke is one, expanding it another.
+        undoSteps: 2,
         gone: ['tail', ...all('tail', 3)],
         run: (c) => {
             select(c, { nodes: points(AT.tail, 0) });
