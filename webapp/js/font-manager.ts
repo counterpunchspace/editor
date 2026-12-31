@@ -4745,14 +4745,13 @@ class FontManager {
             }
             return null;
         }
-        for (const [id, entry] of Object.entries(rawCatalog)) {
-            if (
-                entry?.deleted !== true &&
-                !isStaleCatalogGlyphId(id) &&
-                Array.isArray(entry?.codepoints) &&
-                entry.codepoints.includes(codepoint) &&
-                entry.name
-            ) {
+        for (const id of this.catalogGlyphIdsByCodepoint(
+            rawData,
+            rawCatalog
+        )(codepoint)) {
+            if (isStaleCatalogGlyphId(id)) continue;
+            const entry = rawCatalog[id];
+            if (entry?.name) {
                 return {
                     name: entry.name,
                     exported: entry.exported !== false
@@ -4760,6 +4759,52 @@ class FontManager {
             }
         }
         return null;
+    }
+    private _catalogCodepoints: {
+        docHandle: number;
+        metaRevision: number;
+        idsByCodepoint: Map<number, string[]>;
+    } | null = null;
+    /**
+     * Finds the undeleted catalog entries with a codepoint. The catalog of a
+     * stored font is read once per change of it: a text with a character the
+     * font lacks asks at every compile and at every shaping.
+     */
+    private catalogGlyphIdsByCodepoint(
+        fontJson: unknown,
+        catalog: Record<string, { codepoints?: number[]; deleted?: boolean }>
+    ): (codepoint: number) => string[] {
+        const docHandle = getRustDocHandle(fontJson);
+        const metaRevision =
+            docHandle === null ? 0 : getRustDocMetaRevision(docHandle);
+        const known = this._catalogCodepoints;
+        if (
+            known &&
+            known.docHandle === docHandle &&
+            known.metaRevision === metaRevision
+        )
+            return (codepoint) => known.idsByCodepoint.get(codepoint) ?? [];
+        const idsByCodepoint = new Map<number, string[]>();
+        // Read whole: a stored catalog read entry by entry is much slower.
+        const { toJSON } = catalog as { toJSON?: unknown };
+        const entries = (
+            typeof toJSON === 'function' ? toJSON.call(catalog) : catalog
+        ) as typeof catalog;
+        for (const [id, entry] of Object.entries(entries)) {
+            if (!entry || entry.deleted === true) continue;
+            const { codepoints } = entry;
+            if (!Array.isArray(codepoints)) continue;
+            for (const codepoint of codepoints) {
+                const ids = idsByCodepoint.get(codepoint);
+                if (ids) ids.push(id);
+                else idsByCodepoint.set(codepoint, [id]);
+            }
+        }
+        this._catalogCodepoints =
+            docHandle !== null && docHandle > 0 && metaRevision > 0
+                ? { docHandle, metaRevision, idsByCodepoint }
+                : null;
+        return (codepoint) => idsByCodepoint.get(codepoint) ?? [];
     }
     hydrateLocalGlyphsSyncForWrite(names: string[]): string[] {
         if (!this.localSparseHydrator?.isActive() || !names.length) return [];
