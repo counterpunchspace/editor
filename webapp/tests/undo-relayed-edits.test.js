@@ -20,6 +20,8 @@ const {
     use
 } = require('./helpers/structural-edits');
 
+const { getUndoReachabilityForContext } = require('../js/change-log');
+
 const BLOCKED = 'blocked:collaborator-edit';
 
 beforeEach(() => {
@@ -396,6 +398,31 @@ describe.each(Object.keys(PEN_POINTS))('the pen points of %s', (kind) => {
         change(other, (list) => list.push(point('theirs', 0.9, 90)));
         deliver(other, linked);
         expectRefused(linked);
+    });
+
+    test('points that share a place for a while can be undone', () => {
+        const { main } = openPen();
+        const steps = [
+            setWidth,
+            (win) => change(win, (list) => void (list[1].t = 1)),
+            (win) => change(win, (list) => void (list[1].width = 26)),
+            (win) => change(win, (list) => void (list[1].t = 0.7))
+        ];
+        const states = steps.map((step) => {
+            const before = penPoints(main);
+            step(main);
+            return before;
+        });
+        const last = penPoints(main);
+        for (const before of states.toReversed()) {
+            expect(replay(main)).not.toBeNull();
+            expect(penPoints(main)).toEqual(before);
+        }
+        for (const after of [...states.slice(1), last]) {
+            expect(replay(main, 'redo')).not.toBeNull();
+            expect(penPoints(main)).toEqual(after);
+        }
+        expect(main.problems).toEqual([]);
     });
 
     test('each of several new pen points is stored as it is', () => {
@@ -1273,6 +1300,33 @@ describe('a glyph’s part of a step waits in main while a collaborator edits th
         expectRefused(all.main, 'redo');
     });
 
+    test('undo waits for the other part when the first one lost', () => {
+        const { main, linked, other } = openThree(100, 900);
+        edit(main, (d) => {
+            d.anchors[0].x = 7;
+        });
+        const mine = main.out.splice(0);
+        receive(linked, mine, FROM_MAIN);
+        receive(other, mine);
+        edit(other, (d) => {
+            d.width = 777;
+        });
+        deliver(other, main);
+        setBoth(linked, 600);
+        const packets = linked.out.splice(0);
+        packets.sort((a) => (a.documentId === 'glyph:id-A' ? -1 : 1));
+        receive(main, packets.slice(0, 1), FROM_LINKED);
+        expect(widths(main)).toEqual([777, 500]);
+        expectRefused(main);
+        receive(main, packets.slice(1), FROM_LINKED);
+        expect(widths(main)).toEqual([777, 600]);
+        expect(replay(main)).not.toBeNull();
+        expect(widths(main)).toEqual([777, 500]);
+        expect(stored(main).anchors[0].x).toBe(7);
+        expect(replay(main)).not.toBeNull();
+        expect(stored(main).anchors[0].x).toBe(100);
+    });
+
     test('undo keeps it, when an undo and its redo both wait', () => {
         const all = openThree(100, 900);
         setBoth(all.linked, 600);
@@ -1428,8 +1482,20 @@ describe('an edit that lost to a collaborator’s', () => {
             .slice(lost)
             .map(({ historyItemId }) => historyItemId);
         expect(stored(main).width).toBe(902);
+        const announced = [];
+        main.engine.onHistoryReplayProblem((problem) =>
+            announced.push(problem)
+        );
 
         use(main);
+        const [{ historyItemId }] = main.engine.getChangeLog();
+        const { reachableHistoryItemIds, nextUndoHistoryItemId } =
+            getUndoReachabilityForContext(main.engine.getChangeLog(), {
+                glyphName: 'A',
+                layerId: 'M1'
+            });
+        expect([...reachableHistoryItemIds]).toEqual([historyItemId]);
+        expect(nextUndoHistoryItemId).toBe(historyItemId);
         expect(main.engine.canUndo('A', 'M1')).toBe(true);
         expect(replay(main)).not.toBeNull();
         expect(anchorX(main)).toBe(100);
@@ -1437,6 +1503,7 @@ describe('an edit that lost to a collaborator’s', () => {
         // The user is told of both, once.
         expect(main.problems).toEqual([BLOCKED, BLOCKED]);
         expect(main.refusedItems).toEqual([...ids].reverse());
+        expect(announced.map(({ isPassed }) => isPassed)).toEqual([true, true]);
         expect(replay(main, 'redo')).not.toBeNull();
         expect(replay(main)).not.toBeNull();
         expect(anchorX(main)).toBe(100);
@@ -1446,6 +1513,33 @@ describe('an edit that lost to a collaborator’s', () => {
         expect(replay(main)).toBeNull();
         expect(replay(main)).toBeNull();
         expect(main.problems).toHaveLength(4);
+        expect(announced.slice(2).some(({ isPassed }) => isPassed)).toBe(false);
+    });
+
+    test('undone by its id leaves older edits alone', () => {
+        const windows = openThree(100, 900);
+        const { main, linked, other } = windows;
+        edit(main, (d) => {
+            d.anchors[0].x = 7;
+        });
+        const mine = main.out.splice(0);
+        receive(linked, mine, FROM_MAIN);
+        receive(other, mine);
+        const itemIds = () =>
+            main.engine
+                .getChangeLog()
+                .map(({ historyItemId }) => historyItemId);
+        const anchorItem = itemIds().at(-1);
+        lose(windows);
+        const lostItem = itemIds().at(-1);
+        use(main);
+        const before = document(main);
+        expect(main.engine.undoHistoryItem(lostItem)).toBeNull();
+        expect(document(main)).toEqual(before);
+        expect(main.engine.undoHistoryItem(anchorItem)).not.toBeNull();
+        expect(anchorX(main)).toBe(100);
+        expect(main.engine.undoHistoryItem(anchorItem)).toBeNull();
+        expect(anchorX(main)).toBe(100);
     });
 
     test('doesn’t uncover an older edit of the same value', () => {
@@ -1562,5 +1656,117 @@ describe('the work an undo or a packet takes', () => {
         use(main);
         expect(main.engine.undo('A', 'M2')).not.toBeNull();
         expect(contourQ(stored(main, 'M2')).nodes[1].x).toBe(900);
+    });
+});
+
+/** A step moves a point in both glyphs, before and after it renames them. */
+describe.each(
+    Object.entries({
+        chain: { b: 'c', A: 'b' },
+        swap: { A: 'b', b: 'A' }
+    })
+)('a step that reuses a name in a %s', (_what, renames) => {
+    const glyphs = (win) =>
+        Object.fromEntries(
+            document(win).glyphs.map((glyph) => [glyph.id, glyph])
+        );
+    const xOf = (win, id) =>
+        glyphs(win)[id].layers[0].shapes[0].nodes.map(({ x }) => x);
+    const setX = (win, name, at, x) => {
+        const [drawing] = win.model.findGlyph(name).drawings;
+        drawing.shapes[0].asPath().nodes[at].x = x;
+    };
+    const step = (win, change) => {
+        use(win);
+        win.engine.beginTransaction('step', null, {
+            compileChangeSource: 'keyboard-outline',
+            compileEditType: null
+        });
+        change();
+        win.engine.endTransaction();
+    };
+    const run = (win, order) =>
+        step(win, () => {
+            const names = { A: 'A', b: 'b' };
+            const move = (at, xs) => {
+                setX(win, names.A, at, xs[0]);
+                setX(win, names.b, at, xs[1]);
+            };
+            if (order !== 'after') move(1, [11, 12]);
+            win.model.renameGlyphs(new Map(Object.entries(renames)));
+            Object.assign(names, renames);
+            if (order !== 'before') move(0, [21, 22]);
+        });
+    /** What the font shows, which undo updates by name. */
+    const shown = (win) =>
+        clone(win.engine.getFontJsonSnapshot()).glyphs.map(
+            ({ id, name, layers }) => [
+                id,
+                name,
+                layers[0].shapes[0].nodes.map(({ x }) => x)
+            ]
+        );
+    const expectShown = (win) =>
+        expect(shown(win).sort()).toEqual(
+            Object.values(glyphs(win))
+                .map(({ id, name }) => [id, name, xOf(win, id)])
+                .sort()
+        );
+
+    describe.each(['before', 'after', 'both'])('edits %s', (order) => {
+        test('alone', () => {
+            const { main } = openThree();
+            const start = glyphs(main);
+            run(main, order);
+            const end = glyphs(main);
+            expect([end['id-A'].name, end['id-b'].name]).toEqual([
+                renames.A,
+                renames.b
+            ]);
+            for (let round = 0; round < 2; round += 1) {
+                use(main);
+                expect(main.engine.undo()).not.toBeNull();
+                expect(glyphs(main)).toEqual(start);
+                expectShown(main);
+                expect(main.engine.redo()).not.toBeNull();
+                expect(glyphs(main)).toEqual(end);
+                expectShown(main);
+            }
+        });
+
+        test.each(['main', 'linked'])(
+            'relayed near a collaborator’s, undone in %s',
+            (name) => {
+                const windows = openThree();
+                const { main, linked, other } = windows;
+                const share = () => {
+                    deliver(linked, main, FROM_LINKED);
+                    const packets = main.out.splice(0);
+                    receive(linked, packets, FROM_MAIN);
+                };
+                step(other, () => setX(other, 'A', 2, 900));
+                deliver(other, main);
+                run(linked, order);
+                share();
+                expectShown(main);
+                const end = glyphs(main);
+                const win = windows[name];
+                for (let round = 0; round < 2; round += 1) {
+                    use(win);
+                    expect(win.engine.undo()).not.toBeNull();
+                    share();
+                    expect(glyphs(main)['id-A'].name).toBe('A');
+                    expect(glyphs(main)['id-b'].name).toBe('b');
+                    expect(xOf(main, 'id-A')).toEqual([0, 300, 900, 200, 0]);
+                    expect(xOf(main, 'id-b')).toEqual([0, 10, 10]);
+                    expectShown(main);
+                    use(win);
+                    expect(win.engine.redo()).not.toBeNull();
+                    share();
+                    expect(glyphs(main)).toEqual(end);
+                    expectShown(main);
+                }
+            }
+        );
     });
 });

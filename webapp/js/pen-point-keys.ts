@@ -60,16 +60,19 @@ export function penPointKeyWith(
     return movesIt && typeof value === 'number' ? keyAt(value) : key;
 }
 
-/** Whether a place in the list has another pen point than before. */
+/**
+ * Whether the list has to be written whole: a place in it has another pen
+ * point than before, or has one without a key.
+ */
 export function penPointsMoved(
     before: readonly unknown[],
     after: readonly unknown[]
 ): boolean {
     const were = penPointKeys(before);
-    return penPointKeys(after).some(
+    const are = penPointKeys(after);
+    if (were.includes(null) || are.includes(null)) return true;
+    return are.some(
         (key, place) =>
-            key !== null &&
-            key !== were[place] &&
-            (!isKeyOfPlace(key) || were.includes(key))
+            key !== were[place] && (!isKeyOfPlace(key!) || were.includes(key))
     );
 }

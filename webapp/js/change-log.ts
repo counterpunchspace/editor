@@ -537,6 +537,16 @@ export interface ChangeLogEntry {
      */
     itemIds?: (string | null)[];
     /**
+     * The document of the glyph `path` names, as names change and are used
+     * again. Not part of the cloud’s protocol.
+     */
+    documentId?: string;
+    /**
+     * How many documents the entries of a sent step are for, if several: each
+     * part comes in its own packet. Not part of the cloud’s protocol.
+     */
+    stepDocuments?: number;
+    /**
      * Set by main on another window’s edit that met a collaborator’s: the
      * collaborator’s value stands ('lost'), or the entry’s values can’t be
      * told ('unknown'). An item with an unknown entry is never undone or
@@ -657,6 +667,10 @@ function buildChangeLogEntry(
         op: fields.op,
         path: fields.path,
         ...(fields.itemIds ? { itemIds: fields.itemIds } : {}),
+        ...(fields.documentId ? { documentId: fields.documentId } : {}),
+        ...(fields.stepDocuments
+            ? { stepDocuments: fields.stepDocuments }
+            : {}),
         ...(fields.replayLimit ? { replayLimit: fields.replayLimit } : {}),
         oldValue: fields.oldValue,
         newValue: fields.newValue,
@@ -1685,15 +1699,30 @@ export function resolveHistoryTargetItem(
     }
 }
 
-/** Whether a collaborator’s values stand in place of all the item changed. */
-export function isLostHistoryItem({ entries }: HistoryStackItem): boolean {
-    let isLost = false;
+/** Whether collaborators’ values stand in place of all that is here of the item. */
+export function hasOnlyLostEntries({ entries }: HistoryStackItem): boolean {
+    const replayable = entries.filter(isReplayableHistoryEntry);
+    return (
+        replayable.length > 0 &&
+        replayable.every(({ replayLimit }) => replayLimit === 'lost')
+    );
+}
+
+/** The same, with no part of the item still on its way. */
+export function isLostHistoryItem(item: HistoryStackItem): boolean {
+    if (!hasOnlyLostEntries(item)) return false;
+    const arrived = new Map<string, Set<string | undefined>>();
+    const entries = item.entries.filter(isReplayableHistoryEntry);
     for (const entry of entries) {
-        if (!isReplayableHistoryEntry(entry)) continue;
-        if (entry.replayLimit !== 'lost') return false;
-        isLost = true;
+        const key = transactionKey(item.id, entry);
+        if (!arrived.has(key)) arrived.set(key, new Set());
+        arrived.get(key)!.add(entry.documentId);
     }
-    return isLost;
+    return entries.every(
+        (entry) =>
+            arrived.get(transactionKey(item.id, entry))!.size >=
+            (entry.stepDocuments ?? 1)
+    );
 }
 
 type HistoryTargetCandidate = Pick<
@@ -1754,7 +1783,8 @@ export function selectHistoryTarget<T extends HistoryTargetCandidate>(
 /**
  * History item ids that belong to the current surface’s undo/redo stack.
  * Includes undone items that are still redoable so they stay bright in
- * History; redo branches discarded by a newer edit are unreachable.
+ * History; redo branches discarded by a newer edit are unreachable, and so are
+ * lost items.
  */
 export function getUndoReachabilityForContext(
     entries: ChangeLogEntry[],
@@ -1775,12 +1805,16 @@ export function getUndoReachabilityForContext(
                 .filter(
                     (item) =>
                         item.replayable &&
+                        !isLostHistoryItem(item) &&
                         !isDiscardedRedoBranch(item, latestCreated)
                 )
                 .map((item) => item.id)
         ),
         nextUndoHistoryItemId:
-            selectHistoryTarget(surfaceItems, 'undo')?.id ?? null
+            resolveHistoryTargetItem(entries, {
+                ...options,
+                historyAction: 'undo'
+            })?.id ?? null
     };
 }
 

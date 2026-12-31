@@ -840,7 +840,11 @@ export class WindowSync {
                 this._queueOutboundBroadcast(
                     _update,
                     isCollaborationMessageEnvelope(collaborationMessage)
-                        ? withFullReplayValues(collaborationMessage, entries)
+                        ? withFullReplayValues(
+                              collaborationMessage,
+                              entries,
+                              meta?.stepDocuments
+                          )
                         : collaborationMessage,
                     documentId,
                     meta?.burstKey,

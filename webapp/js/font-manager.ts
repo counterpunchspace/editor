@@ -1961,6 +1961,7 @@ class FontManager {
                     event as CustomEvent<{
                         historyAction?: string;
                         reason?: string;
+                        isPassed?: boolean;
                     } | null>
                 ).detail ?? null
             );
@@ -2654,7 +2655,11 @@ class FontManager {
      * so this shows nothing for them.
      */
     showHistoryReplayBlockedNotice(
-        detail: { historyAction?: string; reason?: string } | null
+        detail: {
+            historyAction?: string;
+            reason?: string;
+            isPassed?: boolean;
+        } | null
     ): void {
         const isEditPart = detail?.reason === 'edit-partly-kept';
         if (!isEditPart && detail?.reason !== 'collaborator-edit') return;
@@ -2665,12 +2670,16 @@ class FontManager {
         const plugin = window.cloudPlugin;
         if (!assetId || !plugin?.setAssetNotice) return;
         const action = detail.historyAction === 'redo' ? 'Redo' : 'Undo';
+        let title = `${action} skipped: a collaborator changed this since, and their edit was kept.`;
+        if (isEditPart)
+            title =
+                'Not all of the edit was taken back: a collaborator changed some of it meanwhile, and that part was kept.';
+        else if (detail.isPassed)
+            title = `${action} passed over an edit of yours: a collaborator’s change had already replaced it.`;
         plugin.setAssetNotice(assetId, {
             kind: 'history-blocked',
             tone: 'warning',
-            title: isEditPart
-                ? 'Not all of the edit was taken back: a collaborator changed some of it meanwhile, and that part was kept.'
-                : `${action} skipped: a collaborator changed this since, and their edit was kept.`
+            title
         });
         setTimeout(() => {
             plugin.clearAssetNotice?.(assetId, 'history-blocked');

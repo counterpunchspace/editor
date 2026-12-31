@@ -1399,22 +1399,9 @@ class AIAssistant {
                 };
                 item.onUndo = () => {
                     const pse = (window as any).patchSyncEngine;
-                    if (typeof pse?.undo !== 'function') return;
                     const undoResult =
-                        typeof pse.canUndo === 'function' &&
-                        pse.canUndo(
-                            undefined,
-                            undefined,
-                            undefined,
-                            'automation'
-                        )
-                            ? pse.undo(
-                                  undefined,
-                                  undefined,
-                                  undefined,
-                                  'automation'
-                              )
-                            : pse.undo();
+                        appliedHistoryItemId &&
+                        pse?.undoHistoryItem?.(appliedHistoryItemId);
                     if (!undoResult) return;
                     const primaryCard = cards[cards.length - 1];
                     if (primaryCard) {
