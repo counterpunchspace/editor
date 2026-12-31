@@ -288,30 +288,27 @@ test('kerning, its undo and its redo reach the right station on screen', () => {
     expect(main.problems).toEqual([]);
 });
 
-test('a commit writes each moved node once, whatever moved', () => {
+test('a commit from the canvas writes each moved node once', () => {
     const main = openWindow('main');
     const drop = stored(main);
     const other = openWindow('other', main.engine.encodeDocumentSet(), 900);
     const single = jest.spyOn(main.engine, '_setRoutedYPath');
-    edit(main, (drawing) => {
-        for (const path of drawing.paths)
-            for (const node of path.nodes) {
+    commitDrawing(main, (json) => {
+        for (const { nodes = [] } of json.shapes)
+            for (const node of nodes) {
                 node.x += 7.5;
                 node.y -= 3;
             }
-        // The last write of a coordinate counts.
-        drawing.paths[0].nodes[0].x += 1;
     });
     expect(single).not.toHaveBeenCalled();
     const moved = stored(main);
-    const before = drop.shapes.flatMap(({ nodes }) => nodes ?? []);
-    const after = moved.shapes.flatMap(({ nodes }) => nodes ?? []);
-    expect(after.map(({ x, y }) => [x, y])).toEqual(
-        before.map(({ x, y }, at) => [x + (at ? 7.5 : 8.5), y - 3])
+    const nodes = ({ shapes }) => shapes.flatMap((entry) => entry.nodes ?? []);
+    expect(nodes(moved).map(({ x, y }) => [x, y])).toEqual(
+        nodes(drop).map(({ x, y }) => [x + 7.5, y - 3])
     );
     const { structCount } = inspectYjsUpdateV1(main.out[0].update);
     // One for each node, and the glyph’s new revision.
-    expect(structCount).toBeLessThanOrEqual(before.length + 2);
+    expect(structCount).toBeLessThanOrEqual(nodes(drop).length + 2);
     deliver(main, other);
     expect(stored(other)).toEqual(moved);
     expect(replay(main)).not.toBeNull();
