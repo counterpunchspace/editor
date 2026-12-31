@@ -1806,7 +1806,7 @@ impl CloudRoomState {
         Ok(())
     }
 
-    /// Let renamed glyphs keep their documents. Handles swaps.
+    /// Let renamed glyphs keep their documents. Handles swaps and chains.
     pub fn rename_glyph_shards(&mut self, renames: &[(smol_str::SmolStr, smol_str::SmolStr)]) {
         let moved: Vec<_> = renames
             .iter()
@@ -1815,12 +1815,22 @@ impl CloudRoomState {
                 Some((old, new, shard))
             })
             .collect();
-        for (old, new, shard) in moved {
-            // The name of a glyph deleted here and not pushed yet still stands
-            // for that glyph’s document, which the renamed glyph then takes over.
-            let taken = self.glyph_name_to_shard.contains_key(new.as_str());
-            let name = if taken { old } else { new };
-            self.glyph_name_to_shard.insert(name.to_string(), shard);
+        let new_names: HashSet<_> = moved.iter().map(|(_, new, _)| *new).collect();
+        let mut freed: Vec<_> = moved.iter().map(|(old, _, _)| *old).collect();
+        freed.retain(|old| !new_names.contains(old));
+        let mut freed = freed.into_iter();
+        for (_, new, shard) in &moved {
+            // CT-141: The name of a glyph deleted here and not pushed yet still
+            // stands for that glyph’s document. It moves to a name this rename
+            // gives up, so that the push deletes it. There are always enough.
+            if let Some(deleted) = self
+                .glyph_name_to_shard
+                .insert(new.to_string(), shard.clone())
+            {
+                if let Some(name) = freed.next() {
+                    self.glyph_name_to_shard.insert(name.to_string(), deleted);
+                }
+            }
         }
     }
 

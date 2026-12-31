@@ -5124,3 +5124,328 @@ mod tests {
 }
 
 }
+
+/// CT-141, CT-142: Glyphs renamed, deleted and added in a cloud font and in its
+/// copies, brought together with `apply_delta`. The room must hold the glyphs of
+/// the font, and no glyph may leave the font unless a copy deleted it.
+#[cfg(all(test, feature = "ydoc"))]
+mod copies_with_renamed_glyphs {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    type Room = Vec<(String, Vec<u8>)>;
+
+    fn glyph(name: &str, width: u32, component: Option<&str>) -> serde_json::Value {
+        let shapes: Vec<_> = component
+            .map(|base| serde_json::json!({ "id": "c", "reference": base }))
+            .into_iter()
+            .collect();
+        serde_json::json!({
+            "name": name, "category": "Base", "codepoints": [], "exported": true,
+            "layers": [{
+                "id": "m1", "width": width, "shapes": shapes,
+                "master": { "type": "DefaultForMaster", "master": "m1" }
+            }]
+        })
+    }
+
+    /// A–D with the widths 1–4, which stand for the glyphs themselves, and xA.
+    fn open(arena: &mut SessionArena) -> (FontHandle, Room) {
+        let font: Font = serde_json::from_value(serde_json::json!({
+            "upm": 1000, "version": [1, 0], "date": "2026-01-01T00:00:00Z",
+            "axes": [], "instances": [], "names": {},
+            "masters": [{
+                "id": "m1", "name": { "dflt": "Regular" }, "location": {},
+                "metrics": {}, "kerning": {}, "guides": []
+            }],
+            "features": { "classes": {}, "prefixes": {}, "features": [] },
+            "glyphs": [
+                glyph("A", 1, None), glyph("B", 2, None), glyph("C", 3, None),
+                glyph("D", 4, None), glyph("xA", 5, Some("A"))
+            ]
+        }))
+        .unwrap();
+        let (_, room) = crate::ydoc::CloudRoomState::seed_from_font(&font, None).unwrap();
+        let handle = arena.open_cloud_document_set(&refs(&room), false).unwrap();
+        (handle, room)
+    }
+
+    fn refs(room: &Room) -> Vec<(&str, &[u8])> {
+        room.iter().map(|(id, b)| (id.as_str(), b.as_slice())).collect()
+    }
+
+    fn push(arena: &mut SessionArena, font: FontHandle, room: &mut Room) {
+        room.extend(arena.export_cloud_push_updates(font).unwrap());
+        arena.commit_cloud_push(font).unwrap();
+    }
+
+    fn names(arena: &SessionArena, font: FontHandle) -> Vec<String> {
+        let order = arena.layer(font).unwrap().glyph_order();
+        order.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn widths(font: &Font) -> BTreeMap<String, u32> {
+        let width = |g: &babelfont::Glyph| g.layers.first().map_or(0, |d| d.width as u32);
+        font.glyphs.iter().map(|g| (g.name.to_string(), width(g))).collect()
+    }
+
+    fn font_widths(arena: &SessionArena, font: FontHandle) -> BTreeMap<String, u32> {
+        widths(&arena.layer(font).unwrap().materialize_font(None))
+    }
+
+    fn shard(arena: &SessionArena, font: FontHandle, name: &str) -> Option<String> {
+        let state = arena.slot(font).unwrap().cloud_state.as_ref().unwrap();
+        state.shard_id_for_glyph(name)
+    }
+
+    fn renames(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        let owned = |(old, new): &(&str, &str)| (old.to_string(), new.to_string());
+        pairs.iter().map(owned).collect()
+    }
+
+    /// Run `edit`, push, and compare the font and the room with `expected`.
+    fn check(
+        title: &str,
+        expected: &[(&str, u32)],
+        edit: impl Fn(&mut SessionArena, FontHandle),
+    ) {
+        let mut arena = SessionArena::new();
+        let (font, mut room) = open(&mut arena);
+        edit(&mut arena, font);
+        push(&mut arena, font, &mut room);
+        let (_, stored) = crate::ydoc::CloudRoomState::from_document_set(&refs(&room)).unwrap();
+        let mut expected: BTreeMap<String, u32> =
+            expected.iter().map(|(n, w)| (n.to_string(), *w)).collect();
+        expected.insert("xA".into(), 5);
+        assert_eq!(font_widths(&arena, font), expected, "{title}: font");
+        assert_eq!(widths(&stored), expected, "{title}: room");
+    }
+
+    #[test]
+    fn ct141_no_glyph_stays_in_the_room_under_its_old_name() {
+        let both = [("A", 1), ("B", 2), ("C", 3), ("E", 4), ("F", 4)];
+        check("applied, renamed on, applied again", &both, |a, h| {
+            let copy = a.copy_font(h, None).unwrap();
+            a.rename_glyphs(copy, &renames(&[("D", "E")])).unwrap();
+            a.apply_delta(h, copy).unwrap();
+            a.rename_glyphs(h, &renames(&[("E", "F")])).unwrap();
+            a.apply_delta(h, copy).unwrap();
+        });
+        check("two copies rename one glyph", &both, |a, h| {
+            let copies = ["E", "F"].map(|name| {
+                let copy = a.copy_font(h, None).unwrap();
+                a.rename_glyphs(copy, &renames(&[("D", name)])).unwrap();
+                copy
+            });
+            for copy in copies {
+                a.apply_delta(h, copy).unwrap();
+            }
+        });
+        let chained = [("B", 4), ("C", 3), ("D", 1)];
+        for in_copy in [false, true] {
+            check("a chain onto a deleted glyph’s name", &chained, |a, h| {
+                let on = if in_copy { a.copy_font(h, None).unwrap() } else { h };
+                let ids = ["A", "D"].map(|name| shard(a, h, name));
+                a.delete_glyphs(on, &["B".to_string()]).unwrap();
+                a.rename_glyphs(on, &renames(&[("A", "D"), ("D", "B")])).unwrap();
+                a.apply_delta(h, on).unwrap();
+                // The renamed glyphs keep their own documents.
+                assert_eq!(["D", "B"].map(|name| shard(a, h, name)), ids);
+            });
+        }
+    }
+
+    #[test]
+    fn ct142_glyphs_the_copy_does_not_know_stay_in_the_font() {
+        let mut arena = SessionArena::new();
+        let (font, _) = open(&mut arena);
+        let copy = arena.copy_font(font, None).unwrap();
+        arena.rename_glyphs(font, &renames(&[("B", "G")])).unwrap();
+        arena.duplicate_glyph(font, "C", "H").unwrap();
+        arena.delete_glyphs(font, &["D".to_string()]).unwrap();
+        arena.rename_glyphs(copy, &renames(&[("A", "E")])).unwrap();
+        arena.duplicate_glyph(copy, "C", "K").unwrap();
+        arena.apply_delta(font, copy).unwrap();
+        assert_eq!(names(&arena, font), ["E", "G", "C", "H", "K", "xA"]);
+        let drawn = arena.materialize_font(font, None).unwrap();
+        assert_eq!(drawn.glyphs.len(), 6);
+    }
+
+    #[test]
+    fn ct142_a_glyph_edited_in_a_copy_is_listed_again() {
+        let mut arena = SessionArena::new();
+        let (font, _) = open(&mut arena);
+        let copy = arena.copy_font(font, None).unwrap();
+        arena.delete_glyphs(font, &["D".to_string()]).unwrap();
+        arena.set_drawing_width(copy, "D", "m1", 44.0).unwrap();
+        arena.apply_delta(font, copy).unwrap();
+        assert_eq!(names(&arena, font), ["A", "B", "C", "xA", "D"]);
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self, n: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % n
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Edits {
+        /// Renames alone, and only in the copy while one is open.
+        Renames,
+        /// Also deletions and additions, in the font and its copies.
+        AddAndDelete,
+        /// Also edits of drawings.
+        AndWidths,
+    }
+
+    /// Fourteen random steps; returns what went wrong.
+    fn run(seed: u64, edits: Edits) -> Vec<String> {
+        const POOL: [&str; 7] = ["A", "B", "C", "D", "E", "F", "G"];
+        let mut r = Rng(seed * 7919 + 13);
+        for _ in 0..3 {
+            r.next(2);
+        }
+        let mut a = SessionArena::new();
+        let (h, mut room) = open(&mut a);
+        let first: BTreeMap<u32, String> = font_widths(&a, h)
+            .into_iter()
+            .map(|(name, width)| (width, shard(&a, h, &name).unwrap()))
+            .collect();
+        let mut copies: Vec<FontHandle> = Vec::new();
+        let mut log: Vec<String> = Vec::new();
+        let mut problems: Vec<String> = Vec::new();
+        for step in 0..14 {
+            let on = if edits == Edits::Renames {
+                copies.last().copied().unwrap_or(h)
+            } else if copies.is_empty() || r.next(3) == 0 {
+                h
+            } else {
+                copies[r.next(copies.len())]
+            };
+            let here: Vec<String> =
+                names(&a, on).into_iter().filter(|n| n != "xA").collect();
+            let width = 100.0 + step as f64;
+            match r.next(if edits == Edits::AndWidths { 13 } else { 10 }) {
+                0..=3 if !here.is_empty() => {
+                    let mut pairs: Vec<(String, String)> = Vec::new();
+                    for _ in 0..1 + r.next(3) {
+                        let old = here[r.next(here.len())].clone();
+                        let new = POOL[r.next(POOL.len())].to_string();
+                        if !pairs.iter().any(|(o, n)| *o == old || *n == new) {
+                            pairs.push((old, new));
+                        }
+                    }
+                    // A name in use is refused.
+                    let done = a.rename_glyphs(on, &pairs).is_ok();
+                    log.push(format!("{} rename {pairs:?} {done}", on.0));
+                }
+                4 => {
+                    let copy = a.copy_font(on, None).unwrap();
+                    if edits != Edits::Renames || copies.is_empty() {
+                        copies.push(copy);
+                    }
+                    log.push(format!("{} copied to {}", on.0, copy.0));
+                }
+                5 | 6 if !copies.is_empty() => {
+                    let copy = copies[r.next(copies.len())];
+                    let before = names(&a, h);
+                    for _ in 0..1 + r.next(2) {
+                        let deleted = a.apply_delta(h, copy).unwrap().deleted_glyphs;
+                        let after = names(&a, h);
+                        for name in &before {
+                            if !after.contains(name) && !deleted.contains(name.as_str()) {
+                                problems.push(format!("{} dropped {name}", copy.0));
+                            }
+                        }
+                    }
+                    log.push(format!("{} applied", copy.0));
+                    if edits == Edits::Renames {
+                        copies.clear();
+                    }
+                }
+                7 if copies.is_empty() || edits != Edits::Renames => {
+                    push(&mut a, h, &mut room);
+                    log.push("push".into());
+                }
+                8 if edits != Edits::Renames && here.len() > 1 => {
+                    let name = here[r.next(here.len())].clone();
+                    a.delete_glyphs(on, &[name.clone()]).unwrap();
+                    log.push(format!("{} delete {name}", on.0));
+                }
+                9 if edits != Edits::Renames => {
+                    let name = POOL[r.next(POOL.len())];
+                    if a.duplicate_glyph(on, "xA", name).is_ok() {
+                        let layer = &mut a.fonts.get_mut(&on).unwrap().layer;
+                        layer.get_glyph_mut(name).unwrap().layers[0].width = width as f32;
+                        log.push(format!("{} add {name}", on.0));
+                    }
+                }
+                10.. if !here.is_empty() => {
+                    let name = &here[r.next(here.len())];
+                    let layer = &mut a.fonts.get_mut(&on).unwrap().layer;
+                    layer.get_glyph_mut(name).unwrap().layers[0].width = width as f32;
+                    log.push(format!("{} width {name}", on.0));
+                }
+                _ => {}
+            }
+            let layer = a.layer(h).unwrap();
+            let listed = names(&a, h);
+            for name in POOL {
+                let there = layer.get_glyph(name).is_some();
+                if there != listed.iter().any(|n| n == name) {
+                    problems.push(format!("{name} and the glyph order differ"));
+                }
+            }
+            let ids: Vec<_> = POOL.iter().filter_map(|name| shard(&a, h, name)).collect();
+            if ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+                problems.push("two names share a document".into());
+            }
+        }
+        push(&mut a, h, &mut room);
+        let (state, stored) =
+            crate::ydoc::CloudRoomState::from_document_set(&refs(&room)).unwrap();
+        let (got, want) = (widths(&stored), font_widths(&a, h));
+        if got != want {
+            problems.push(format!("room {got:?}, font {want:?}"));
+        }
+        if edits == Edits::Renames {
+            for (name, width) in &got {
+                if state.shard_id_for_glyph(name) != first.get(width).cloned() {
+                    problems.push(format!("{name} (width {width}) changed its document"));
+                }
+            }
+        }
+        if !problems.is_empty() {
+            problems.push(log.join(" | "));
+        }
+        problems
+    }
+
+    /// Before CT-141 and CT-142, `AddAndDelete` failed in 224 of 1,500 seeds.
+    /// `RENAME_SEEDS` runs more than the usual ones.
+    #[test]
+    fn random_renames_in_copies_leave_font_and_room_alike() {
+        let seeds: u64 = std::env::var("RENAME_SEEDS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(150);
+        let mut failed = Vec::new();
+        for edits in [Edits::Renames, Edits::AddAndDelete, Edits::AndWidths] {
+            let mut bad = 0;
+            for seed in 1..=seeds {
+                let problems = run(seed, edits);
+                if !problems.is_empty() {
+                    bad += 1;
+                    failed.push(format!("{edits:?} {seed}: {}", problems.join("\n    ")));
+                }
+            }
+            println!("{edits:?}: {bad} of {seeds} failed");
+        }
+        assert!(failed.is_empty(), "{} failed:\n{}", failed.len(), failed.join("\n"));
+    }
+}
