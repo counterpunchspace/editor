@@ -23899,10 +23899,14 @@ test.describe('cloud collaboration fuzz', () => {
                         const family = await o2Page.evaluate(async () => {
                             const w = window as any;
                             const bridge = w.patchSyncEngine;
-                            const isLoaded = () =>
-                                bridge.hasResidentGlyphDocument(
-                                    bridge.glyphDocumentIdForName('a_o')
+                            // Without a document id while it is put away.
+                            const isLoaded = () => {
+                                const id = bridge.glyphDocumentIdForName('a_o');
+                                return (
+                                    id !== null &&
+                                    bridge.hasResidentGlyphDocument(id)
                                 );
+                            };
                             const wasLoaded = isLoaded();
                             if (wasLoaded)
                                 await w.cloudPlugin.ensureSparseHydration({
