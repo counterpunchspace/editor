@@ -2895,13 +2895,19 @@ export function buildSmoothPointSlideMutationAtT(
     const count = mutation.nodes.length;
     if (count === nodes.length) {
         mutation.nodes = mutation.nodes.map((node, index) => {
-            const { id } =
+            const same =
                 nodes[
                     (nodeIndex + index - mutation.insertedNodeIndex + count) %
                         count
                 ];
-            return id ? { ...node, id } : node;
+            return cloneNodeData(same, node);
         });
+    } else {
+        const index = mutation.insertedNodeIndex;
+        mutation.nodes[index] = cloneNodeData(
+            nodes[nodeIndex],
+            mutation.nodes[index]
+        );
     }
     return {
         ...mutation,

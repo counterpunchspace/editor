@@ -29,17 +29,13 @@ const WRONG_TODAY = {
     'connect a path with a pen path': { atOnce: MOVED_NODE },
     'split an open path': { atOnce: MOVED_NODE },
     'split a pen path': { atOnce: MOVED_NODE },
-    'slide a smooth point along its curve': {
-        alone: 'the point and its handles are made anew, without their data (pen points, other apps’ data)'
-    },
     'scale the selection': {
         during: 'with a component selected, any remote edit stops the scaling where it was'
     }
 };
 /** Items whose own data the route replaces on purpose. */
 const DATA_REPLACED = {
-    'replace a contour in place': /square\d/,
-    'slide a smooth point along its curve': /round\d/
+    'replace a contour in place': /square\d/
 };
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
