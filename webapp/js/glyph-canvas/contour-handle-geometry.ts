@@ -323,6 +323,7 @@ export function getContourTipIndex(
 
 export function cloneBabelfontNode(node: Babelfont.Node): Babelfont.Node {
     return {
+        ...(node.id ? { id: node.id } : {}),
         x: node.x,
         y: node.y,
         nodetype: node.nodetype,

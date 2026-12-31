@@ -119,4 +119,23 @@ describe('the pen in linked drawings, with a collaborator', () => {
         expect(contours('M2')).toEqual(before);
         expect(contours('M1')[AT.open]).toHaveLength(4);
     });
+
+    test('the points the path had stay the same points', async () => {
+        const ids = () => c.mine('n').shapes[AT.open].nodes.map(({ id }) => id);
+        const before = clone(ids());
+        select(c, { nodes: points(AT.open, 3) });
+        click(850, 260);
+        click(890, 280);
+        c.editor.undoActivePathDrawingStep();
+        await collaborator((drawing) => (drawing.width += 1));
+        await finish();
+        contours('M1');
+        contours('M2');
+        expect(ids().slice(0, 4)).toEqual(before);
+        expect(
+            c.editor
+                .getCurrentDrawingDataFromStack()
+                .shapes[AT.open].nodes.map(({ id }) => id)
+        ).toEqual(ids());
+    });
 });

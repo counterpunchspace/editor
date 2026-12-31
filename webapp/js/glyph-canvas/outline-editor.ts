@@ -822,7 +822,6 @@ export type PathDrawingUndoEntry = {
     pathIndex: number;
     drawingNodes: Array<{
         drawing: Drawing;
-        startId: string | undefined;
         nodes: Babelfont.Node[];
     }>;
     session: ActivePathDrawingSession | null;
@@ -8016,33 +8015,31 @@ export class OutlineEditor {
         const original = state.session.startedFromExistingPath
             ? (state.undoStack[0]?.drawingNodes ?? [])
             : null;
-        const targets = steps.drawingNodes.map(
-            ({ drawing, startId, nodes }) => {
-                const liveDrawing = live(drawing);
-                // The rebuild leaves drawings alone that nobody else changed.
-                const kept = liveDrawing.paths.find(
+        const targets = steps.drawingNodes.map(({ drawing, nodes }) => {
+            const liveDrawing = live(drawing);
+            // The rebuild leaves drawings alone that nobody else changed.
+            const kept = liveDrawing.paths.find(
+                (candidate) =>
+                    candidate.nodes[0]?.id === nodes[0]?.id &&
+                    outline(candidate.nodes) === outline(nodes)
+            );
+            if (kept || !original)
+                return {
+                    drawing: liveDrawing,
+                    nodes,
+                    path: kept ?? null
+                };
+            const before = original.find(
+                (entry) => entry.drawing.id === drawing.id
+            );
+            const path =
+                before &&
+                liveDrawing.paths.find(
                     (candidate) =>
-                        candidate.nodes[0]?.id === startId &&
-                        outline(candidate.nodes) === outline(nodes)
+                        outline(candidate.nodes) === outline(before.nodes)
                 );
-                if (kept || !original)
-                    return {
-                        drawing: liveDrawing,
-                        nodes,
-                        path: kept ?? null
-                    };
-                const before = original.find(
-                    (entry) => entry.drawing.id === drawing.id
-                );
-                const path =
-                    before &&
-                    liveDrawing.paths.find(
-                        (candidate) =>
-                            outline(candidate.nodes) === outline(before.nodes)
-                    );
-                return { drawing: liveDrawing, nodes, path };
-            }
-        );
+            return { drawing: liveDrawing, nodes, path };
+        });
         const drop = (drawings: Drawing[]): void => {
             for (const { id } of drawings)
                 if (id)
@@ -22626,7 +22623,6 @@ export class OutlineEditor {
             if (path) {
                 drawingNodes.push({
                     drawing,
-                    startId: path.nodes[0]?.id,
                     nodes: path.nodes.map((node: Babelfont.Node) =>
                         cloneBabelfontNode(node)
                     )
