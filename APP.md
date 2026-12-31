@@ -167,12 +167,24 @@ or closes, the linked window puts those edits into the write-ahead log, the
 same rows main would have written, so they are sent when the font is open
 again. “Make this the main window” first commits what is still being typed or
 dragged, asks the other linked windows for theirs, and stores everything
-before it reloads. If storing fails, the window stays as it is and says why.
+before it reloads. If storing fails, the window stays as it is and says why;
+so does a linked window that main’s closing would have closed. If another
+window doesn’t answer, or the font lacks edits this window couldn’t take in,
+the user decides whether to go on without them. Edits stay marked with the
+account main sent them for, so no other account sends them.
 A font without a room has no log: the window stores its documents and its
 history in IndexedDB instead (`webapp/js/main-takeover.ts`). After the reload
 the font opens from them with its unsaved changes and its undo history, also
 if it was never saved or its file is gone (`webapp/js/font-handover.ts`). The
-record is deleted once the font is open. A cloud font starts with an empty
+record is deleted once the font is open, or half a year later if it never is.
+
+Main tells its linked windows where the font is saved and what its file held
+when main last read or wrote it (`font-home`, `webapp/js/font-home.ts`), when
+it opens the font and after every save, Save As or change from outside. They
+follow with their path and URL and know from it alone whether the font is in
+the cloud. The new main opens that file, and only a handover stored for it.
+Its first save compares the file with what the old main knew, and asks before
+it replaces a newer one, also if nobody knows. A cloud font starts with an empty
 undo history, as after any reload of main.
 
 Edits that are not on a peer’s WebSocket subset still arrive: core publishes
