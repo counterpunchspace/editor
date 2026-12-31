@@ -503,6 +503,12 @@ function historyWrite(
     return entry.op === 'set' && value === undefined ? 'delete' : 'set';
 }
 
+/** A glyph’s document, with the drawing if the path is in one. */
+const drawingRoot = (path: EntryPath, documentId: string): string =>
+    path[2] === 'layers' && path.length > 3
+        ? `${documentId}\0${path[3]}`
+        : documentId;
+
 /** A copy of the engine's glyph name index (see `_snapshotGlyphNameMaps`). */
 type GlyphNameMapsSnapshot = {
     idByName: Map<string, string>;
@@ -515,6 +521,8 @@ type GlyphNameMapsSnapshot = {
 type HistoryGroup = {
     /** The part’s or the entries’ own path. */
     path: EntryPath;
+    /** The document of its glyph. */
+    documentId?: string;
     /** Null for a path that isn’t inside a drawing. */
     part: string | null;
     entries: ChangeLogEntry[];
@@ -1404,6 +1412,7 @@ export type CollaboratorTouchSnapshot = {
     touches: Array<{
         seq: number;
         path: string;
+        documentId?: string;
         isBackground?: boolean;
     }>;
     drawingSetTouches: Array<{
@@ -1674,8 +1683,16 @@ export class PatchSyncEngine {
         seq: number;
         path: string;
         segments?: string[];
+        /** The glyph’s document, which stays when the glyph is renamed. */
+        documentId?: string;
         isBackground?: boolean;
     }> = [];
+    /** What `_isTouchedByCollaborator` looks up, for the touches so far. */
+    private _touchedRoots: {
+        touches: PatchSyncEngine['_collaboratorTouches'];
+        count: number;
+        roots: Set<string>;
+    } | null = null;
     /**
      * Glyphs in which a collaborator added, removed or replaced a drawing,
      * by change-log index. Undoing a structural edit of the glyph’s other
@@ -15775,28 +15792,51 @@ export class PatchSyncEngine {
                   ];
         });
     }
-    /** The drawings, glyphs and font keys a collaborator changed. */
-    private _isTouchedByCollaborator(): (path: EntryPath) => boolean {
-        const rootOf = (path: readonly (string | number)[]) =>
-            path[0] === 'glyphs'
-                ? path.slice(0, path[2] === 'layers' ? 4 : 2).join('\0')
-                : String(path[0]);
-        const roots = new Set<string>();
-        for (const touch of this._collaboratorTouches) {
+    /**
+     * Whether a collaborator changed anything in the drawing, glyph or font
+     * key of a path; `documentId` is the glyph’s, whatever its name was.
+     */
+    private _isTouchedByCollaborator(
+        path: EntryPath,
+        documentId: string | undefined
+    ): boolean {
+        if (this._droppedCollaboratorTouchMaxSeq !== null) return true;
+        const touches = this._collaboratorTouches;
+        // Touches are only added to a list; what drops some makes a new one.
+        if (this._touchedRoots?.touches !== touches)
+            this._touchedRoots = { touches, count: 0, roots: new Set() };
+        const known = this._touchedRoots;
+        const { roots } = known;
+        for (; known.count < touches.length; known.count += 1) {
+            const touch = touches[known.count];
             const segments = (touch.segments ??= historyPathSegments(
                 touch.path
             ));
-            roots.add(rootOf(segments));
-            if (segments.length > 3 && segments[0] === 'glyphs')
-                roots.add(`in ${segments[1]}`);
+            if (segments[0] !== 'glyphs') {
+                roots.add(segments[0] ?? 'font');
+                continue;
+            }
+            const glyph = (touch.documentId ??=
+                this.documentIdForPath(segments));
+            roots.add(drawingRoot(segments, glyph));
+            if (segments.length > 3) roots.add(`in ${glyph}`);
         }
-        if (this._droppedCollaboratorTouchMaxSeq !== null || roots.has('font'))
-            return () => true;
-        return (path) =>
-            roots.has(rootOf(path)) ||
-            (path[0] === 'glyphs' &&
-                (roots.has(rootOf(path.slice(0, 2))) ||
-                    (path.length < 4 && roots.has(`in ${path[1]}`))));
+        if (roots.has('font')) return true;
+        if (!documentId) return roots.has(String(path[0]));
+        return (
+            roots.has(documentId) ||
+            roots.has(drawingRoot(path, documentId)) ||
+            (path.length < 4 && roots.has(`in ${documentId}`))
+        );
+    }
+    /** `path` with the name its glyph has here now. */
+    private _pathHere(
+        path: EntryPath,
+        documentId: string | undefined
+    ): EntryPath {
+        const glyphId = documentId && glyphIdFromDocumentId(documentId);
+        const name = glyphId ? this._glyphNameById.get(glyphId) : undefined;
+        return name ? [path[0], name, ...path.slice(2)] : path;
     }
     /**
      * What the documents hold for a group of history entries. One reader is
@@ -15809,7 +15849,8 @@ export class PatchSyncEngine {
             if (!held.has(key)) held.set(key, read());
             return held.get(key);
         };
-        return ({ path, part, entries: [entry] }) => {
+        return ({ path: named, part, documentId, entries: [entry] }) => {
+            const path = this._pathHere(named, documentId);
             const [root] = path;
             if (part !== null) {
                 const at = joinPathWithGlyphSeparator(path.slice(0, 4));
@@ -15817,7 +15858,11 @@ export class PatchSyncEngine {
                 return isPlainRecord(drawing) ? drawing[part] : undefined;
             }
             if (this._isGlyphRootPath(path) || this._isDrawingRootPath(path))
-                return this._readReplaySnapshot(entry.path) ?? undefined;
+                return (
+                    this._readReplaySnapshot(
+                        joinPathWithGlyphSeparator(path)
+                    ) ?? undefined
+                );
             if (root === 'masters' || root === 'instances')
                 return valueInFont(
                     once(root, () => this._readTopLevelJsonFromY(root)),
@@ -15832,23 +15877,41 @@ export class PatchSyncEngine {
     }
     /**
      * The entries near what a collaborator changed, by what they write.
-     * Elsewhere the documents can hold nothing but this user’s edits.
+     * Elsewhere the documents can hold nothing but this user’s edits. Those
+     * of a packet are all of `packetDocumentId`, if that is a glyph’s.
      */
     private _historyGroupsNearCollaborators(
-        entries: ChangeLogEntry[]
+        entries: ChangeLogEntry[],
+        packetDocumentId = ''
     ): HistoryGroup[] {
         if (
             !this._collaboratorTouches.length &&
             this._droppedCollaboratorTouchMaxSeq === null
         )
             return [];
-        const isTouched = this._isTouchedByCollaborator();
+        const renames = this._collectGlyphRenamesFromEntries(entries);
+        const documentIds = new Map<string, string>();
+        const documentIdOf = (glyphName: string): string => {
+            if (glyphIdFromDocumentId(packetDocumentId))
+                return packetDocumentId;
+            let documentId = documentIds.get(glyphName);
+            if (!documentId) {
+                const name = this._liveGlyphName(glyphName, renames);
+                documentId = this.documentIdForPath(['glyphs', name]);
+                documentIds.set(glyphName, documentId);
+            }
+            return documentId;
+        };
         const groups = new Map<string, HistoryGroup>();
         for (const entry of entries) {
             if (entry.path === 'font' || !isReplayableHistoryEntry(entry))
                 continue;
             const path = this._toYDocPath(this._parseEntryPath(entry.path));
-            if (!isTouched(path)) continue;
+            const documentId =
+                path[0] === 'glyphs' && path.length > 1
+                    ? documentIdOf(String(path[1]))
+                    : undefined;
+            if (!this._isTouchedByCollaborator(path, documentId)) continue;
             const isInDrawing =
                 path[0] === 'glyphs' && path[2] === 'layers' && path.length > 4;
             const part = isInDrawing ? drawingPart(path) : null;
@@ -15856,7 +15919,13 @@ export class PatchSyncEngine {
             const key = target.join('\0');
             const group = groups.get(key);
             if (group) group.entries.push(entry);
-            else groups.set(key, { path: target, part, entries: [entry] });
+            else
+                groups.set(key, {
+                    path: target,
+                    part,
+                    documentId,
+                    entries: [entry]
+                });
         }
         return [...groups.values()];
     }
@@ -15962,12 +16031,14 @@ export class PatchSyncEngine {
      * changed anything near it.
      */
     private _watchRelayedEdit(
-        entries: ChangeLogEntry[]
+        entries: ChangeLogEntry[],
+        documentId: string
     ): ((filled: ChangeLogEntry[]) => ChangeLogEntry[]) | null {
         const read = this._historyValueReader();
         const places = new Map(entries.map((entry, index) => [entry, index]));
         const groups = this._historyGroupsNearCollaborators(
-            entries.filter(({ historyAction }) => historyAction === 'change')
+            entries.filter(({ historyAction }) => historyAction === 'change'),
+            documentId
         ).map((group) => ({
             group,
             indices: group.entries.map((entry) => places.get(entry)!),
@@ -16142,15 +16213,14 @@ export class PatchSyncEngine {
                     entry.originatingGlyphName
                 )
         );
+        const renames = this._collectGlyphRenamesFromEntries(edit);
         const entries = new Map<string, ChangeLogEntry[]>();
-        // A renamed glyph’s entries go by the name it had.
-        if (!edit.some(({ glyphRenames }) => glyphRenames?.length))
-            for (const entry of edit) {
-                const documentId = this._documentIdForHistoryEntry(entry);
-                const list = entries.get(documentId);
-                if (list) list.push(entry);
-                else entries.set(documentId, [entry]);
-            }
+        for (const entry of edit) {
+            const documentId = this._documentIdForHistoryEntry(entry, renames);
+            const list = entries.get(documentId);
+            if (list) list.push(entry);
+            else entries.set(documentId, [entry]);
+        }
         this._relayedStep = { key, entries };
         return entries;
     }
@@ -16172,7 +16242,8 @@ export class PatchSyncEngine {
             return null;
         const read = this._historyValueReader();
         const watched = this._historyGroupsNearCollaborators(
-            this._relayedStepEntries(step).get(documentId) ?? []
+            this._relayedStepEntries(step).get(documentId) ?? [],
+            documentId
         ).map((group) => ({ group, before: read(group) }));
         if (!watched.length) return null;
         const [from, to] =
@@ -16509,7 +16580,10 @@ export class PatchSyncEngine {
             );
             const settleRelayedEdit =
                 options?.fromLinkedWindow && undoableRemoteEntries.length > 0
-                    ? this._watchRelayedEdit(undoableRemoteEntries)
+                    ? this._watchRelayedEdit(
+                          undoableRemoteEntries,
+                          resolvedDocumentId
+                      )
                     : null;
             const findShapeTouches = options?.fromCollaborator
                 ? this._watchCollaboratorShapes(
@@ -19569,6 +19643,9 @@ export class PatchSyncEngine {
                 touches.push({
                     seq: touch.seq - offset,
                     path: touch.path,
+                    ...(touch.documentId
+                        ? { documentId: touch.documentId }
+                        : undefined),
                     ...(touch.isBackground ? { isBackground: true } : undefined)
                 });
             }
@@ -19611,6 +19688,9 @@ export class PatchSyncEngine {
                   .map((touch) => ({
                       seq: Math.min(maxSeq, Math.floor(touch.seq)),
                       path: touch.path,
+                      ...(typeof touch.documentId === 'string'
+                          ? { documentId: touch.documentId }
+                          : undefined),
                       ...(touch.isBackground
                           ? { isBackground: true }
                           : undefined)
@@ -24629,6 +24709,9 @@ export class PatchSyncEngine {
                     seq,
                     path,
                     segments: segs,
+                    ...(segs[0] === 'glyphs' && segs.length > 1
+                        ? { documentId: this.documentIdForPath(segs) }
+                        : undefined),
                     ...(isBackground ? { isBackground: true } : undefined)
                 });
                 if (!entries) {
@@ -24660,13 +24743,10 @@ export class PatchSyncEngine {
                 glyphName
             });
         }
-        const trimTouchLog = (list: Array<{ seq: number }>) => {
-            if (list.length <= MAX_COLLABORATOR_TOUCHES) return;
-            const dropped = list.splice(
-                0,
-                list.length - MAX_COLLABORATOR_TOUCHES
-            );
-            for (const touch of dropped) {
+        const trimmed = <T extends { seq: number }>(list: T[]): T[] => {
+            const count = list.length - MAX_COLLABORATOR_TOUCHES;
+            if (count <= 0) return list;
+            for (const touch of list.slice(0, count)) {
                 this._droppedCollaboratorTouchMaxSeq =
                     this._droppedCollaboratorTouchMaxSeq === null
                         ? touch.seq
@@ -24675,9 +24755,12 @@ export class PatchSyncEngine {
                               touch.seq
                           );
             }
+            return list.slice(count);
         };
-        trimTouchLog(this._collaboratorTouches);
-        trimTouchLog(this._collaboratorDrawingSetTouches);
+        this._collaboratorTouches = trimmed(this._collaboratorTouches);
+        this._collaboratorDrawingSetTouches = trimmed(
+            this._collaboratorDrawingSetTouches
+        );
     }
     /** The background drawings an item writes whole, as `glyph\0drawing`. */
     private readonly _backgroundDrawingsByItem = new WeakMap<

@@ -27,8 +27,7 @@ export function penPointKeys(points: readonly unknown[]): (string | null)[] {
     });
     const seen = new Set<string>();
     const repeated = new Set<string>();
-    for (const key of keys)
-        if (key) (seen.has(key) ? repeated : seen).add(key);
+    for (const key of keys) if (key) (seen.has(key) ? repeated : seen).add(key);
     return keys.map((key) => (key && repeated.has(key) ? null : key));
 }
 

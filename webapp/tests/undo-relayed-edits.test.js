@@ -1286,3 +1286,109 @@ describe('a glyph’s part of a step waits in main while a collaborator edits th
         expectRefused(all.main);
     });
 });
+
+/** One step of a script renames “A” to “AA” and moves its point q1. */
+describe.each(['before', 'after'])(
+    'a step that moves a point %s it renames the glyph',
+    (order) => {
+        const glyphOf = (win) =>
+            document(win).glyphs.find(({ id }) => id === 'id-A');
+        const state = (win) => {
+            const { name, layers } = glyphOf(win);
+            const nodesOfQ = contourQ(layers[0]).nodes;
+            return [name, nodesOfQ.find(({ id }) => id === 'q1').x];
+        };
+        const setX = (win, x) => {
+            const { name } = glyphOf(win);
+            const target = drawingOf(win, 'M1', name);
+            path(target, 'q').nodes[1].x = x;
+        };
+        function transact(win, change) {
+            use(win);
+            win.engine.beginTransaction('step', null, {
+                compileChangeSource: 'keyboard-outline',
+                compileEditType: null
+            });
+            change();
+            win.engine.endTransaction();
+        }
+        const renameAndMove = (win) =>
+            transact(win, () => {
+                if (order === 'before') setX(win, 470);
+                win.model.renameGlyphs(new Map([['A', 'AA']]));
+                if (order === 'after') {
+                    path(drawingOf(win, 'M1', 'AA'), 'q').nodes[1].x = 470;
+                }
+            });
+        // Such a step belongs to the font’s undo.
+        const replayFont = (win, action) => {
+            use(win);
+            return win.engine[action]();
+        };
+
+        test.each([
+            ['loses', 100, 900, 900],
+            ['wins', 900, 100, 470]
+        ])(
+            'and %s against a collaborator’s simultaneous move',
+            (_what, linkedClient, otherClient, x) => {
+                const { main, linked, other } = openThree(
+                    linkedClient,
+                    otherClient
+                );
+                transact(other, () => setX(other, 900));
+                deliver(other, main);
+                renameAndMove(linked);
+                deliver(linked, main, FROM_LINKED);
+                expect(state(main)).toEqual(['AA', x]);
+                expect(replayFont(main, 'undo')).not.toBeNull();
+                expect(state(main)).toEqual(['A', 900]);
+                expect(replayFont(main, 'redo')).not.toBeNull();
+                expect(state(main)).toEqual(['AA', x]);
+                expect(main.problems).toEqual([]);
+            }
+        );
+
+        test.each(['undo', 'redo'])(
+            '%s that met a collaborator’s move is final',
+            (action) => {
+                const { main, linked, other } = openThree();
+                renameAndMove(linked);
+                receive(other, deliver(linked, main, FROM_LINKED));
+                if (action === 'redo') {
+                    replayFont(linked, 'undo');
+                    receive(other, deliver(linked, main, FROM_LINKED));
+                }
+                transact(other, () => setX(other, 900));
+                deliver(other, main);
+                expect(replayFont(linked, action)).not.toBeNull();
+                deliver(linked, main, FROM_LINKED);
+                const before = document(main);
+                const back = action === 'undo' ? 'redo' : 'undo';
+                expect(replayFont(main, back)).toBeNull();
+                expect(main.problems).toEqual([BLOCKED]);
+                expect(document(main)).toEqual(before);
+            }
+        );
+    }
+);
+
+test('an edit after a rename meets what a collaborator changed before it', () => {
+    const { main, linked, other } = openThree(100, 900);
+    edit(other, (d) => {
+        path(d, 'q').nodes[1].x = 900;
+    });
+    deliver(other, main);
+    use(linked);
+    linked.model.renameGlyphs(new Map([['A', 'AA']]));
+    const mine = stored(linked, 'M1', 'AA');
+    contourQ(mine).nodes[1].x = 470;
+    commitDrawings(linked, { AA: mine }, 'M1', 'edit');
+    deliver(linked, main, FROM_LINKED);
+    const x = () => contourQ(stored(main, 'M1', 'AA')).nodes[1].x;
+    expect(x()).toBe(900);
+    use(main);
+    expect(main.engine.undo('AA', 'M1')).toBeNull();
+    expect(main.problems).toEqual([BLOCKED]);
+    expect(x()).toBe(900);
+});

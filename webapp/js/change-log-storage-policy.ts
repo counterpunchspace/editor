@@ -429,6 +429,7 @@ export function computeChangeLogTrimCutoff(
 export interface CollaboratorPathTouch {
     seq: number;
     path: string;
+    documentId?: string;
     segments?: string[];
     isBackground?: boolean;
 }
@@ -442,12 +443,7 @@ export function shiftCollaboratorTouchesAfterTrim(
     for (const touch of touches) {
         const nextSeq = touch.seq - cut;
         if (nextSeq > 0) {
-            shifted.push({
-                seq: nextSeq,
-                path: touch.path,
-                segments: touch.segments,
-                ...(touch.isBackground ? { isBackground: true } : undefined)
-            });
+            shifted.push({ ...touch, seq: nextSeq });
         }
     }
     return shifted;
