@@ -23892,6 +23892,36 @@ test.describe('cloud collaboration fuzz', () => {
                     // via `ensureSparseKerningBlockersHydrated`, commit cleanly,
                     // and converge to M.
                     if (!sparseKernCheck.ligResidentBefore) {
+                        // The hydrations above also load the family of the
+                        // glyph open in O2. Random edits can bring `a_o` into
+                        // it (`o` as a component of `q`), so it is put away
+                        // again.
+                        const family = await o2Page.evaluate(async () => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const isLoaded = () =>
+                                bridge.hasResidentGlyphDocument(
+                                    bridge.glyphDocumentIdForName('a_o')
+                                );
+                            const wasLoaded = isLoaded();
+                            if (wasLoaded)
+                                await w.cloudPlugin.ensureSparseHydration({
+                                    text: '',
+                                    glyphNames: ['reh-ar'],
+                                    purpose: 'compile'
+                                });
+                            return {
+                                openGlyph:
+                                    w.glyphCanvas?.getCurrentGlyphName?.() ??
+                                    null,
+                                wasLoaded,
+                                isLoaded: isLoaded()
+                            };
+                        });
+                        if (family.wasLoaded)
+                            record(
+                                `FH-100: a_o came with the family of O2’s open glyph ${family.openGlyph} and was put away again (loaded now: ${family.isLoaded})`
+                            );
                         const fh100Commit = await o2Page.evaluate(async () => {
                             const w = window as any;
                             const bridge = w.patchSyncEngine;

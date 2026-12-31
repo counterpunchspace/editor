@@ -562,7 +562,9 @@ export class CloudCollabPyPeer {
                 'Sec-Fetch-Site': 'same-origin',
                 ...cloudCollabOperatorBrowserHeaders()
             },
-            failOnStatusCode: false
+            failOnStatusCode: false,
+            // Of a connection the local server dropped, never of an answer.
+            maxRetries: 2
         });
         const text = await resp.text();
         if (!resp.ok()) {
