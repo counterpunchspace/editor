@@ -4,6 +4,9 @@ const console = new Logger('GlyphData');
 
 const GLYPH_DATA_URL = '/data/glyph-data.json.gz';
 
+/** Raise it when the fields of `GlyphDataIndex` change their meaning. */
+const CATALOG_FORMAT = 1;
+
 /** Hex digits from a codepoint query, without the leading zeros in `U+08A8`. */
 export function codepointQuery(normalized: string): string {
     const hex = normalized.replace(/^(?:u\+|0x)/, '');
@@ -180,6 +183,10 @@ class RecordTable {
             count < 0xffff ? new Uint16Array(size) : new Uint32Array(size);
     }
 
+    copyFrom(other: RecordTable): void {
+        this.slots = copyOfColumn(other.slots);
+    }
+
     find(hash: number, isIt: (index: number) => boolean): number | undefined {
         const index = this.slots[this.slotOf(hash, isIt)]! - 1;
         return index < 0 ? undefined : index;
@@ -199,6 +206,15 @@ class RecordTable {
     }
 }
 
+/** A copy that belongs to this window, also when `column` is another’s. */
+function copyOfColumn<
+    T extends Int32Array | Uint8Array | Uint16Array | Uint32Array
+>(column: T): T {
+    // Another window’s array is no instance of this window’s classes.
+    const name = column[Symbol.toStringTag] as 'Uint8Array';
+    return new globalThis[name](column) as T;
+}
+
 function hashOfName(name: string): number {
     let hash = 0x811c9dc5;
     for (let at = 0; at < name.length; at += 1)
@@ -211,6 +227,7 @@ function hashOfName(name: string): number {
  * JavaScript search index for Add Glyphs and Glyph.glyphData lookups.
  */
 export class GlyphDataIndex {
+    readonly format = CATALOG_FORMAT;
     private count = 0;
     private codepoints = new Int32Array(0);
     private glyphNamesBlob = '';
@@ -446,7 +463,41 @@ export class GlyphDataIndex {
         return record;
     }
 
+    /**
+     * Takes the catalog of the window that opened this one, if it has it. Both
+     * run in one process, so the long strings of names exist only once. Only
+     * strings are shared: an object would keep a closed window in memory.
+     */
+    private takeFromOpener(): boolean {
+        let other: GlyphDataIndex | undefined;
+        try {
+            other = (window.opener as Window | null)?.glyphDataIndex;
+            if (other?.format !== CATALOG_FORMAT || !other.isReady())
+                return false;
+        } catch {
+            return false; // a page of another site
+        }
+        this.codepoints = copyOfColumn(other.codepoints);
+        this.glyphNamesBlob = other.glyphNamesBlob;
+        this.glyphNameOffsets = copyOfColumn(other.glyphNameOffsets);
+        this.unicodeNamesBlob = other.unicodeNamesBlob;
+        this.unicodeNameOffsets = copyOfColumn(other.unicodeNameOffsets);
+        for (const [key] of INTERNED_COLUMNS) {
+            const { table, ids } = other.interned[key];
+            this.interned[key] = { table: [...table], ids: copyOfColumn(ids) };
+        }
+        this.sparseExtrasBlob = other.sparseExtrasBlob;
+        this.sparseExtraStarts = copyOfColumn(other.sparseExtraStarts);
+        this.sparseExtraLengths = copyOfColumn(other.sparseExtraLengths);
+        this.byCodepoint.copyFrom(other.byCodepoint);
+        this.byName.copyFrom(other.byName);
+        this.scriptBySuffix = null;
+        this.count = other.count;
+        return true;
+    }
+
     private async load(): Promise<void> {
+        if (this.takeFromOpener()) return;
         const response = await fetch(GLYPH_DATA_URL);
         if (!response.ok) {
             throw new Error(
@@ -457,9 +508,6 @@ export class GlyphDataIndex {
             await decompressGzipResponse(response)
         ) as GlyphData[];
         this.applyRecords(records);
-        if (typeof window !== 'undefined') {
-            window.dispatchEvent(new Event('counterpunch:glyph-data-ready'));
-        }
         console.log(`Loaded ${this.count} Glyph Data records.`);
     }
 

@@ -127,6 +127,93 @@ describe('GlyphDataIndex', () => {
         expect(index.getGlyphDataForName('A-lat')).toBeUndefined();
     });
 
+    describe('in a window opened by another one', () => {
+        const loadWithOpener = async (opener) => {
+            const { opener: before } = window;
+            window.opener = opener;
+            const { fetch: fetchBefore } = globalThis;
+            globalThis.fetch = jest.fn(async () => ({ ok: false, status: 1 }));
+            const index = new GlyphDataIndex();
+            try {
+                await index.ensureReady().catch(() => {});
+                return { index, fetched: globalThis.fetch.mock.calls.length };
+            } finally {
+                window.opener = before;
+                globalThis.fetch = fetchBefore;
+            }
+        };
+
+        test('takes the opener’s catalog instead of loading its own', async () => {
+            const records = JSON.parse(
+                zlib.gunzipSync(
+                    fs.readFileSync(
+                        path.join(__dirname, '../data/glyph-data.json.gz')
+                    )
+                )
+            );
+            const other = new GlyphDataIndex();
+            other.loadRecordsForTests(records);
+            const { index, fetched } = await loadWithOpener({
+                glyphDataIndex: other
+            });
+            expect(fetched).toBe(0);
+            const all = index.search('', Infinity);
+            expect(all).toHaveLength(records.length);
+            expect(all).toEqual(other.search('', Infinity));
+            expect(
+                records.filter(
+                    ({ glyph_name }) =>
+                        index.getGlyphDataForName(glyph_name)?.glyph_name !==
+                        glyph_name
+                )
+            ).toEqual([]);
+            expect(index.scriptForNameSuffix('ar')).toBe('Arabic');
+
+            // Only strings and numbers are shared, never an object: one would
+            // keep the opener in memory after it has closed.
+            const objectsIn = (value, found = new Set()) => {
+                if (value && typeof value === 'object' && !found.has(value)) {
+                    found.add(value);
+                    if (!ArrayBuffer.isView(value))
+                        Object.values(value).forEach((v) =>
+                            objectsIn(v, found)
+                        );
+                    else found.add(value.buffer);
+                }
+                return found;
+            };
+            const others = objectsIn(other);
+            expect([...objectsIn(index)].filter((o) => others.has(o))).toEqual(
+                []
+            );
+
+            other.resetForTests();
+            expect(index.getGlyphDataForName('alef-ar')?.codepoint).toBe(0x627);
+        });
+
+        test('loads its own when the opener has none it can use', async () => {
+            const newer = new GlyphDataIndex();
+            newer.loadRecordsForTests(sample);
+            newer.format += 1;
+            const foreign = {
+                get glyphDataIndex() {
+                    throw new Error('SecurityError');
+                }
+            };
+            for (const opener of [
+                null,
+                {},
+                { glyphDataIndex: new GlyphDataIndex() },
+                { glyphDataIndex: newer },
+                foreign
+            ]) {
+                const { index, fetched } = await loadWithOpener(opener);
+                expect(fetched).toBe(1);
+                expect(index.isReady()).toBe(false);
+            }
+        });
+    });
+
     test('learns the writing script of glyph name suffixes', () => {
         const index = new GlyphDataIndex();
         const record = (glyph_name, script) => ({
