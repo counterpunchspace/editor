@@ -175,7 +175,8 @@ import {
     reorderRustGlyphs,
     spliceArrayDiscard,
     syncReadWindowAfterDirectGlyphWrite,
-    yrsDrawingToRustDoc
+    yrsDrawingToRustDoc,
+    snapshotRustDocProxy
 } from './rust-doc-store';
 import {
     canonicalDrawing,
@@ -24754,10 +24755,11 @@ export class PatchSyncEngine {
         dropGeometryIds = false
     ): unknown {
         const prepare = (
-            candidate: unknown,
+            held: unknown,
             isShapeEntry = false,
             isNodeEntry = false
         ): unknown => {
+            const candidate = snapshotRustDocProxy(held);
             if (Array.isArray(candidate)) {
                 return candidate.map((item) =>
                     prepare(item, isShapeEntry, isNodeEntry)

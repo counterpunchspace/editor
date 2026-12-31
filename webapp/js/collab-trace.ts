@@ -144,14 +144,12 @@ function canonicalShape(
 
 /** Width, shapes and anchors of a drawing (model object or JSON), or null. */
 export function canonicalDrawing(drawing: unknown): CanonicalDrawing | null {
-    const source = asRecord(drawing);
-    if (!source) {
-        return null;
+    let record = asRecord(drawing);
+    // A model drawing gives a view of the font data, and that gives plain
+    // values at once; read one by one, each value is a call into Rust.
+    while (typeof record?.toJSON === 'function') {
+        record = asRecord((record.toJSON as () => unknown)());
     }
-    const record =
-        typeof source.toJSON === 'function'
-            ? asRecord((source.toJSON as () => unknown)())
-            : source;
     if (!record) {
         return null;
     }

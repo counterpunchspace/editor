@@ -30,7 +30,9 @@ const SHAPE_RUNTIME_KEYS = ['isInterpolated', 'layerData'] as const;
 export function omitRestingDrawingRuntimeKeys(
     record: PlainObject
 ): PlainObject {
-    if (!RESTING_DRAWING_RUNTIME_KEYS.some((key) => key in record)) {
+    // One call into Rust for a view of the font data, not one for each key.
+    const keys = Object.keys(record);
+    if (!RESTING_DRAWING_RUNTIME_KEYS.some((key) => keys.includes(key))) {
         return record;
     }
     const next = { ...record };
