@@ -9,6 +9,7 @@ use crate::drawing_geometry::{decode_geometry_topology, DRAWING_GEOMETRY_TOPOLOG
 use crate::yjs_utils::update_integrity::{
     parse_update_structure_with_observer, UpdateStructureObserver,
 };
+use crate::yjs_utils::EncodedUpdate;
 use serde::Serialize;
 use yrs::block::BlockRange;
 use yrs::updates::decoder::{Decoder, DecoderV1};
@@ -271,7 +272,9 @@ impl OverwrittenEntries {
 /// The drawing structures and deletions an update carries. An entry that was
 /// written over another names no key on the wire, so a structure is told by
 /// its content.
-pub fn structures_in_update(update: &[u8]) -> Result<UpdateStructures, String> {
+pub fn structures_in_update(
+    update: &(impl EncodedUpdate + ?Sized),
+) -> Result<UpdateStructures, String> {
     #[derive(Default)]
     struct Found {
         origin: Option<ID>,

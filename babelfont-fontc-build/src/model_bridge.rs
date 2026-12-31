@@ -12,6 +12,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use wasm_bindgen::prelude::*;
+use crate::js_pieces::{
+    in_bytes, in_update, js_text, out_bytes, out_bytes_with, InBytes, OutBytes, OutText,
+};
+use counterpunch_core::yjs_utils::EncodedUpdate;
 use yrs::{Array, ArrayPrelim, GetString, Map, MapPrelim, Text, TextPrelim, Transact};
 
 fn to_json_js<T: serde::Serialize + ?Sized>(val: &T) -> Result<String, JsValue> {
@@ -5066,16 +5070,17 @@ struct YDocReadEnvelope<'a, T: serde::Serialize> {
 fn encode_ydoc_read_result<T: serde::Serialize>(
     val: &T,
     traces: &[counterpunch_core::ydoc_read::SkippedPairTrace],
-) -> Result<String, JsValue> {
+) -> Result<OutText, JsValue> {
     if traces.is_empty() {
-        to_json_js(val)
+        js_text(val)
     } else {
-        to_json_js(&YDocReadEnvelope {
+        js_text(&YDocReadEnvelope {
             ydoc_read_envelope: true,
             v: val,
             t: traces,
         })
     }
+    .map_err(err_to_js)
 }
 
 /// Read a `YrsMap` using canonical `fromYType` semantics (`counterpunch_core::ydoc_read::from_ymap`),
@@ -5087,7 +5092,7 @@ pub fn yrs_map_from_ytype(
     parent_sub: Option<String>,
     is_drawing: bool,
     glyph_name: Option<String>,
-) -> Result<String, JsValue> {
+) -> Result<OutText, JsValue> {
     with_yrs_map(handle, map_id, |txn, m| {
         let mut traces = Vec::new();
         let val = counterpunch_core::ydoc_read::from_ymap_streamable(
@@ -5105,7 +5110,7 @@ pub fn yrs_map_from_ytype(
 
 /// Read a `YrsArray` using canonical `fromYType` semantics (`counterpunch_core::ydoc_read::from_yval`).
 #[wasm_bindgen]
-pub fn yrs_array_from_ytype(handle: u32, array_id: u32) -> Result<String, JsValue> {
+pub fn yrs_array_from_ytype(handle: u32, array_id: u32) -> Result<OutText, JsValue> {
     with_yrs_array(handle, array_id, |txn, a| {
         let mut traces = Vec::new();
         let val = counterpunch_core::ydoc_read::from_yval(
@@ -5126,7 +5131,7 @@ pub fn yrs_map_from_ydrawing(
     handle: u32,
     map_id: u32,
     glyph_name: Option<String>,
-) -> Result<String, JsValue> {
+) -> Result<OutText, JsValue> {
     with_yrs_map(handle, map_id, |txn, m| {
         let mut traces = Vec::new();
         let val = counterpunch_core::ydoc_read::from_ydrawing_map_streamable(
@@ -5158,7 +5163,7 @@ pub fn yrs_map_drawing_to_json_without_fs(
 
 /// Read a `font` root `YrsMap` back into full Babelfont Font JSON (`yDocToJson`).
 #[wasm_bindgen]
-pub fn yrs_font_map_to_json(handle: u32, font_map_id: u32) -> Result<String, JsValue> {
+pub fn yrs_font_map_to_json(handle: u32, font_map_id: u32) -> Result<OutText, JsValue> {
     with_yrs_map(handle, font_map_id, |txn, m| {
         let mut traces = Vec::new();
         let val = counterpunch_core::ydoc_read::ydoc_font_map_to_json(txn, m, &mut traces)
@@ -5671,14 +5676,9 @@ pub fn yjs_merge_updates(updates: &js_sys::Array) -> Result<Vec<u8>, JsValue> {
     // for all incremental delta merges and delete sets.
     let mut merged: Option<Update> = None;
     for i in 0..len {
-        let val = updates.get(i);
-        let buf = val
-            .dyn_into::<js_sys::Uint8Array>()
-            .unwrap_or_else(|v| js_sys::Uint8Array::new(&v))
-            .to_vec();
-        if !buf.is_empty() {
-            let decoded_update = Update::decode_v1(&buf).map_err(err_to_js)?;
-            drop(buf);
+        let update = in_update(in_bytes(updates.get(i)));
+        if !update.is_empty() {
+            let decoded_update = Update::decode(&mut update.decoder()).map_err(err_to_js)?;
             merged = Some(match merged.take() {
                 Some(acc) => Update::merge_updates([acc, decoded_update]),
                 None => decoded_update,
@@ -5701,13 +5701,15 @@ pub fn yjs_diff_update(update: &[u8], state_vector: &[u8]) -> Result<Vec<u8>, Js
 }
 
 #[wasm_bindgen]
-pub fn yjs_count_encoded_structs(update: &[u8]) -> Result<u32, JsValue> {
-    counterpunch_core::yjs_utils::count_encoded_structs_v1(update).map_err(err_to_js)
+pub fn yjs_count_encoded_structs(update: InBytes) -> Result<u32, JsValue> {
+    let update = in_update(update);
+    counterpunch_core::yjs_utils::count_encoded_structs_v1(&update).map_err(err_to_js)
 }
 
 #[wasm_bindgen]
-pub fn yjs_inspect_update_json(update: &[u8]) -> Result<String, JsValue> {
-    let info = counterpunch_core::yjs_utils::inspect_update_v1(update).map_err(err_to_js)?;
+pub fn yjs_inspect_update_json(update: InBytes) -> Result<String, JsValue> {
+    let update = in_update(update);
+    let info = counterpunch_core::yjs_utils::inspect_update_v1(&update).map_err(err_to_js)?;
     serde_json::to_string(&info).map_err(err_to_js)
 }
 
@@ -5734,8 +5736,9 @@ pub fn yjs_split_update(update: &[u8], target_bytes: usize, max_bytes: usize) ->
 }
 
 #[wasm_bindgen]
-pub fn yjs_assert_encodable_state(bytes: &[u8], document_id: &str) -> Result<(), JsValue> {
-    counterpunch_core::update_integrity::assert_encodable_state_v1(bytes, document_id)
+pub fn yjs_assert_encodable_state(bytes: InBytes, document_id: &str) -> Result<(), JsValue> {
+    let bytes = in_update(bytes);
+    counterpunch_core::update_integrity::assert_encodable_state_v1(&bytes, document_id)
         .map_err(err_to_js)
 }
 
@@ -6267,37 +6270,44 @@ pub fn yrs_doc_collected_byte_length(handle: u32) -> Result<u32, JsValue> {
 }
 
 #[wasm_bindgen]
-pub fn yrs_doc_encode_state_v1(handle: u32) -> Result<Vec<u8>, JsValue> {
+pub fn yrs_doc_encode_state_v1(handle: u32) -> Result<OutBytes, JsValue> {
     use yrs::updates::encoder::Encode;
     use yrs::{ReadTxn, StateVector, Transact};
     with_yrs_doc(handle, |doc| {
         let txn = doc.transact();
-        let base = counterpunch_core::yjs_utils::encode_state_as_update_v1_presized(
-            &txn,
-            &StateVector::default(),
-        );
         if let Some(pending) = txn.store().pending_update() {
+            let base = counterpunch_core::yjs_utils::encode_state_as_update_v1_presized(
+                &txn,
+                &StateVector::default(),
+            );
             let pending_bytes = pending.update.encode_v1();
             if base.len() <= 2 {
-                return Ok(pending_bytes);
+                return Ok(out_bytes(pending_bytes));
             }
             return counterpunch_core::yjs_utils::merge_updates_v1(&[&base, &pending_bytes])
+                .map(out_bytes)
                 .map_err(err_to_js);
         }
-        Ok(base)
+        Ok(out_bytes_with(|start| {
+            counterpunch_core::yjs_utils::encode_state_as_update_v1_in_pieces(
+                &txn,
+                &StateVector::default(),
+                start,
+            )
+        }))
     })
 }
 
 #[wasm_bindgen]
-pub fn yrs_doc_encode_diff_v1(handle: u32, state_vector: &[u8]) -> Result<Vec<u8>, JsValue> {
+pub fn yrs_doc_encode_diff_v1(handle: u32, state_vector: &[u8]) -> Result<OutBytes, JsValue> {
     use yrs::updates::decoder::Decode;
     use yrs::{StateVector, Transact};
     let sv = StateVector::decode_v1(state_vector).map_err(err_to_js)?;
     with_yrs_doc(handle, |doc| {
-        Ok(counterpunch_core::yjs_utils::encode_state_as_update_v1_presized(
-            &doc.transact(),
-            &sv,
-        ))
+        let txn = doc.transact();
+        Ok(out_bytes_with(|start| {
+            counterpunch_core::yjs_utils::encode_state_as_update_v1_in_pieces(&txn, &sv, start)
+        }))
     })
 }
 
@@ -6346,7 +6356,7 @@ pub fn yrs_doc_begin_txn(handle: u32) -> Result<(), JsValue> {
 }
 
 #[wasm_bindgen]
-pub fn yrs_doc_end_txn(handle: u32) -> Result<Vec<u8>, JsValue> {
+pub fn yrs_doc_end_txn(handle: u32) -> Result<OutBytes, JsValue> {
     use yrs::Transact;
     // CW-284: Pop `txn_before_snap` and clone `doc` inside a tiny arena borrow,
     // then encode the transaction delta outside `YRS_DOC_ARENA`.
@@ -6363,13 +6373,12 @@ pub fn yrs_doc_end_txn(handle: u32) -> Result<Vec<u8>, JsValue> {
         Ok(Some((entry.doc.clone(), before_snap)))
     })?;
     let Some((doc, before_snap)) = maybe_encode else {
-        return Ok(Vec::new());
+        return Ok(out_bytes(Vec::new()));
     };
     let txn = doc.transact();
-    Ok(counterpunch_core::yjs_utils::encode_txn_delta_v1_presized(
-        &txn,
-        &before_snap,
-    ))
+    Ok(out_bytes_with(|start| {
+        counterpunch_core::yjs_utils::encode_txn_delta_v1_in_pieces(&txn, &before_snap, start)
+    }))
 }
 
 #[wasm_bindgen]
@@ -6503,8 +6512,9 @@ pub fn yrs_doc_commits_seen_by_writer_json(
 
 /// The drawing structures and deletions an update carries.
 #[wasm_bindgen]
-pub fn yjs_structures_in_update_json(update: &[u8]) -> Result<String, JsValue> {
-    let found = counterpunch_core::structure_history::structures_in_update(update)
+pub fn yjs_structures_in_update_json(update: InBytes) -> Result<String, JsValue> {
+    let update = in_update(update);
+    let found = counterpunch_core::structure_history::structures_in_update(&update)
         .map_err(err_to_js)?;
     serde_json::to_string(&found).map_err(err_to_js)
 }
@@ -6553,15 +6563,13 @@ fn apply_yrs_update_in_entry<R>(
 }
 
 #[wasm_bindgen]
-pub fn yrs_doc_apply_update_v1(handle: u32, update: Vec<u8>) -> Result<bool, JsValue> {
+pub fn yrs_doc_apply_update_v1(handle: u32, update: InBytes) -> Result<bool, JsValue> {
     use yrs::updates::decoder::Decode;
-    use yrs::Update;
+    let update = in_update(update);
     if update.is_empty() {
         return Ok(false);
     }
-    let decoded = Update::decode_v1(&update).map_err(err_to_js)?;
-    // CW-90: Drop raw encoded bytes immediately before mutating the yrs::Doc.
-    drop(update);
+    let decoded = yrs::Update::decode(&mut update.decoder()).map_err(err_to_js)?;
     let (_, did_change) = apply_yrs_update_in_entry(handle, |txn| {
         txn.apply_update(decoded);
     })?;
@@ -6573,12 +6581,12 @@ const YRS_SPLIT_TXN_THRESHOLD_BYTES: usize = 128 * 1024;
 /// CW-58 / CW-90 / CW-161 / CW-256 / CW-264: Shared single-pass integrity apply helper
 /// for both single-update and multi-update entry points. Validates structure before
 /// `Update::decode_v1`, clears unified pre-compile caches before large (>128 KiB) decodes,
-/// drops each raw `Vec<u8>` immediately after decoding, and commits+reopens `TransactionMut`
+/// reads each update from JavaScript’s memory in pieces, and commits+reopens `TransactionMut`
 /// after large updates so `yrs` runs transaction GC between >1 MiB parts.
 fn apply_yrs_updates_with_integrity_inner(
     handle: u32,
     document_id: &str,
-    updates: impl IntoIterator<Item = Vec<u8>>,
+    updates: impl IntoIterator<Item = InBytes>,
 ) -> Result<bool, JsValue> {
     assert_yrs_writable()?;
     use yrs::{ReadTxn, Transact};
@@ -6602,7 +6610,8 @@ fn apply_yrs_updates_with_integrity_inner(
     let mut revs: Vec<String> = Vec::new();
     let mut txn = Some(doc.transact_mut());
     for buf in iter {
-        let buf_len = buf.len();
+        let buf = in_update(buf);
+        let buf_len = buf.byte_len();
         if buf_len == 0 {
             continue;
         }
@@ -6629,8 +6638,10 @@ fn apply_yrs_updates_with_integrity_inner(
             crate::clear_unified_pre_compile_caches(false);
             cleared_pre_compile = true;
         }
+        let part_before_sv = active_txn.state_vector();
         let decoded = match counterpunch_core::update_integrity::decode_update_v1_for_apply(
             &buf,
+            &part_before_sv,
             document_id,
         ) {
             Ok(u) => u,
@@ -6639,8 +6650,6 @@ fn apply_yrs_updates_with_integrity_inner(
                 break;
             }
         };
-        drop(buf);
-        let part_before_sv = active_txn.state_vector();
         active_txn.apply_update(decoded);
         if let Err(error) = counterpunch_core::update_integrity::assert_no_pending_state(
             active_txn,
@@ -6689,10 +6698,10 @@ fn apply_yrs_updates_with_integrity_inner(
 #[wasm_bindgen]
 pub fn yrs_doc_apply_update_with_integrity(
     handle: u32,
-    update: Vec<u8>,
+    update: InBytes,
     document_id: &str,
 ) -> Result<bool, JsValue> {
-    if update.is_empty() {
+    if in_update(update.clone()).is_empty() {
         return Ok(false);
     }
     apply_yrs_updates_with_integrity_inner(handle, document_id, std::iter::once(update))
@@ -6712,12 +6721,7 @@ pub fn yrs_doc_apply_updates_with_integrity(
     apply_yrs_updates_with_integrity_inner(
         handle,
         document_id,
-        (0..len).map(|i| {
-            let val = updates.get(i);
-            val.dyn_into::<js_sys::Uint8Array>()
-                .unwrap_or_else(|v| js_sys::Uint8Array::new(&v))
-                .to_vec()
-        }),
+        (0..len).map(|i| in_bytes(updates.get(i))),
     )
 }
 
@@ -6734,9 +6738,10 @@ pub fn yrs_doc_assert_encodable(handle: u32, document_id: &str) -> Result<(), Js
 }
 
 #[wasm_bindgen]
-pub fn yrs_doc_unsent_row_is_integrated(handle: u32, update: &[u8]) -> Result<bool, JsValue> {
+pub fn yrs_doc_unsent_row_is_integrated(handle: u32, update: InBytes) -> Result<bool, JsValue> {
+    let update = in_update(update);
     with_yrs_doc(handle, |doc| {
-        counterpunch_core::yjs_utils::unsent_row_is_integrated_on_doc(doc, update)
+        counterpunch_core::yjs_utils::unsent_row_is_integrated_on_doc(doc, &update)
             .map_err(err_to_js)
     })
 }
@@ -6744,13 +6749,14 @@ pub fn yrs_doc_unsent_row_is_integrated(handle: u32, update: &[u8]) -> Result<bo
 #[wasm_bindgen]
 pub fn yrs_doc_classify_unsent_row_json(
     handle: u32,
-    update: &[u8],
+    update: InBytes,
     document_id: &str,
 ) -> Result<String, JsValue> {
+    let update = in_update(update);
     with_yrs_doc(handle, |doc| {
         let verdict = counterpunch_core::yjs_utils::classify_unsent_row_on_doc(
             doc,
-            update,
+            &update,
             document_id,
         );
         serde_json::to_string(&verdict).map_err(err_to_js)
@@ -7093,21 +7099,23 @@ pub fn yjs_decode_state_vector_json(sv_bytes: &[u8]) -> Result<String, JsValue> 
 
 #[wasm_bindgen]
 pub fn yjs_extract_root_map_string_values_json(
-    update: &[u8],
+    update: InBytes,
     map_name: &str,
     key_name: &str,
 ) -> Result<String, JsValue> {
+    let update = in_update(update);
     let vals = counterpunch_core::yjs_utils::extract_root_map_string_values_v1(
-        update, map_name, key_name,
+        &update, map_name, key_name,
     )
     .map_err(err_to_js)?;
     serde_json::to_string(&vals).map_err(err_to_js)
 }
 
 #[wasm_bindgen]
-pub fn yrs_doc_is_update_noop(handle: u32, update: &[u8]) -> Result<bool, JsValue> {
+pub fn yrs_doc_is_update_noop(handle: u32, update: InBytes) -> Result<bool, JsValue> {
+    let update = in_update(update);
     with_yrs_doc(handle, |doc| {
-        counterpunch_core::yjs_utils::is_update_noop_on_doc(doc, update).map_err(err_to_js)
+        counterpunch_core::yjs_utils::is_update_noop_on_doc(doc, &update).map_err(err_to_js)
     })
 }
 
@@ -8084,14 +8092,16 @@ pub fn yjs_ensure_core_has_glyphs_map(update: &[u8]) -> Result<Vec<u8>, JsValue>
 }
 
 #[wasm_bindgen]
-pub fn yjs_assert_complete_glyph_state(update: &[u8], document_id: &str) -> Result<(), JsValue> {
-    counterpunch_core::update_integrity::assert_complete_glyph_state_v1(update, document_id)
+pub fn yjs_assert_complete_glyph_state(update: InBytes, document_id: &str) -> Result<(), JsValue> {
+    let update = in_update(update);
+    counterpunch_core::update_integrity::assert_complete_glyph_state_v1(&update, document_id)
         .map_err(err_to_js)
 }
 
 #[wasm_bindgen]
-pub fn yjs_is_complete_document_state(update: &[u8], document_id: &str) -> bool {
-    counterpunch_core::update_integrity::is_complete_document_state_v1(update, document_id)
+pub fn yjs_is_complete_document_state(update: InBytes, document_id: &str) -> bool {
+    let update = in_update(update);
+    counterpunch_core::update_integrity::is_complete_document_state_v1(&update, document_id)
 }
 
 #[cfg(test)]
