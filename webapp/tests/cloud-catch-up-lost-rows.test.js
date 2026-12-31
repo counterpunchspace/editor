@@ -20,7 +20,11 @@ Object.defineProperty(global, 'crypto', {
 });
 const {
     GLYPH,
+    EDITS,
+    clone,
     closeWindows,
+    compacted,
+    deliver,
     edit,
     openPair,
     openWindow,
@@ -92,6 +96,7 @@ const binary = (bytes, headers) =>
 /** One glyph room: its log, its receipts and its HTTP answers. */
 class GlyphRoom {
     constructor(state) {
+        this.checkpoint = 0;
         this.rows = [state];
         this.receipts = new Map();
         this.onPost = async () => null;
@@ -101,14 +106,23 @@ class GlyphRoom {
         this.rows.push(update.slice());
         return this.rows.length;
     }
-    state() {
+    bytes() {
         const doc = new Y.Doc();
         for (const row of this.rows) Y.applyUpdate(doc, row);
         const bytes = Y.encodeStateAsUpdate(doc);
         doc.destroy();
-        return binary(bytes, {
+        return bytes;
+    }
+    state() {
+        return binary(this.bytes(), {
             'X-Checkpoint-Log-Id': String(this.rows.length)
         });
+    }
+    /** Folds the log into a checkpoint; the rows are gone, their ids stay. */
+    compact() {
+        const bytes = compacted(this.bytes());
+        this.checkpoint = this.rows.length;
+        this.rows = this.rows.map(() => bytes);
     }
     async fetch(url, options) {
         if (options?.method === 'POST') {
@@ -138,6 +152,11 @@ class GlyphRoom {
         if (!pathname.endsWith('/live')) return this.state();
         const after = Number(searchParams.get('afterLogId') || 0);
         const through = this.rows.length;
+        if (after < this.checkpoint) {
+            const state = this.state();
+            state.headers.set('X-Catch-Up', 'state');
+            return state;
+        }
         return binary(
             Buffer.concat([
                 frame(
@@ -163,6 +182,17 @@ class GlyphRoom {
         );
     }
 }
+
+const SEEDS = Number(process.env.CATCH_UP_SEEDS || 25);
+const seededRandom = (seed) => {
+    let state = seed * 2654435761;
+    return () => {
+        state = (state + 0x6d2b79f5) | 0;
+        let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+        mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed);
+        return ((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296;
+    };
+};
 
 const originalFetch = global.fetch;
 const originalIndexedDb = global.indexedDB;
@@ -378,4 +408,119 @@ describe('an unsent edit on top of one the glyph was loaded without', () => {
         expect(nodeX(second, 'q2')).toBe(520);
         expect(room.rows).toHaveLength(4);
     }, 60000);
+});
+
+describe('unsent edits replayed over a room that was compacted meanwhile', () => {
+    const NAMES = Object.keys(EDITS);
+    const plain = (win) => clone(stored(win));
+
+    test.each(Array.from({ length: SEEDS }, (_, seed) => [seed + 1]))(
+        'seed %i',
+        async (seed) => {
+            const random = seededRandom(seed);
+            const pick = (list) => list[Math.floor(random() * list.length)];
+            const [mine, theirs] = openPair(random() < 0.5);
+            const room = new GlyphRoom(mine.engine.encodeDocumentState(GLYPH));
+            global.fetch = async (url, options) =>
+                url.includes('glyph')
+                    ? room.fetch(url, options)
+                    : json(404, {});
+            // A page that closes: its edits are in the write-ahead log, and
+            // the room took some of them without its hearing so.
+            const closing = sessionFor(mine);
+            closing._pumpHttpPublishQueue = () => {};
+            let loaded = null;
+            // Loaded at some point on the way, as an open that takes long.
+            const loadFont = () => {
+                loaded = {
+                    documents: mine.engine
+                        .encodeDocumentSet()
+                        .map((document) =>
+                            document.documentId === GLYPH
+                                ? { ...document, bytes: room.bytes() }
+                                : document
+                        ),
+                    logId: room.rows.length
+                };
+            };
+            loadFont();
+            let taking = true;
+            const steps = 3 + Math.floor(random() * 6);
+            const tryEdit = (win) => {
+                try {
+                    edit(win, EDITS[pick(NAMES)].apply);
+                } catch {
+                    // The point or contour it is about is gone.
+                    win.engine.endTransaction();
+                }
+            };
+            for (let step = 0; step < steps; step += 1) {
+                if (random() < 0.2) loadFont();
+                const action = random();
+                if (action < 0.45) {
+                    tryEdit(mine);
+                    for (const row of mine.out.splice(0)) {
+                        await closing.persistOutgoingUpdate(
+                            row.update,
+                            row.message,
+                            row.documentId
+                        );
+                        if (random() < 0.4) taking = false;
+                        if (taking) {
+                            const id = closing._wal
+                                .recordsFor(GLYPH)
+                                .at(-1).clientTransactionId;
+                            room.receipts.set(id, room.append(row.update));
+                            deliver({ out: [row] }, theirs);
+                        }
+                    }
+                } else if (action < 0.8) {
+                    tryEdit(theirs);
+                    for (const row of theirs.out.splice(0))
+                        room.append(row.update);
+                } else room.compact();
+            }
+            if (random() < 0.5) room.compact();
+            closing.disconnect();
+
+            const reopened = openWindow('reopened', loaded.documents);
+            rememberLoadedDocumentLogCursor(
+                reopened.engine,
+                GLYPH,
+                loaded.logId,
+                'test'
+            );
+            const session = sessionFor(reopened);
+            jest.spyOn(
+                session,
+                '_waitForLiveTransportSynced'
+            ).mockResolvedValue();
+            await session._completeSessionReadyBarrier();
+            await session.flushPendingHttpPublishes();
+            if (random() < 0.5) room.compact();
+            tryEdit(reopened);
+            await session.flushPendingHttpPublishes();
+            await session.catchUpDocuments([GLYPH], {
+                matchCoreRevision: false
+            });
+            const peer = sessionFor(theirs);
+            await peer.catchUpDocuments([GLYPH], { matchCoreRevision: false });
+
+            expect(reopened.engine.isDocumentIdBroken(GLYPH)).toBe(false);
+            expect(session._wal.pendingCount).toBe(0);
+            // Every edit of the closed page and of the collaborator is
+            // stored, and both windows show the same.
+            const stored = new Y.Doc();
+            Y.applyUpdate(stored, room.bytes());
+            for (const win of [mine, theirs, reopened])
+                expect(
+                    stored.unsentRowIsIntegrated(
+                        win.engine.encodeDocumentState(GLYPH)
+                    )
+                ).toBe(true);
+            stored.destroy();
+            expect(plain(reopened)).toEqual(plain(theirs));
+        },
+        60000
+    );
 });
