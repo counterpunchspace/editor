@@ -39,6 +39,8 @@ const DATA_REPLACED = {
     'replace a contour in place': /square\d/
 };
 
+const { AT } = require('./helpers/canvas-structural-commands');
+
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
 let c;
@@ -219,6 +221,48 @@ describe('in a drawing with a stored offset', () => {
             await c.engine.undo();
         expect(inRoom(c.engine)).toEqual(before);
     });
+});
+
+describe('commands of the model give the same outline with an offset', () => {
+    const path = () => c.model('n').shapes[AT.open].asPath();
+    const placesOf = (drawing) =>
+        rounded(
+            shown(clone(drawing)).shapes.map(({ nodes = [] }) =>
+                nodes.map(({ x, y }) => [x, y])
+            )
+        );
+    const whole = { M1: 37, M2: -20 };
+    for (const [name, offsets, run] of [
+        [
+            'path.stroke.expand()',
+            whole,
+            () => {
+                path().stroke.set({ width: 20, height: 20 });
+                expect(path().stroke.expand().length).toBeGreaterThan(0);
+            }
+        ],
+        [
+            'drawing.expandStrokes()',
+            whole,
+            () => {
+                path().stroke.set({ width: 20, height: 20 });
+                c.model('n').expandStrokes();
+            }
+        ]
+    ])
+        test(name, async () => {
+            const outlines = [];
+            for (const stored of [undefined, offsets]) {
+                c = await openRoute({}, { offsets: stored });
+                run();
+                const inModel = placesOf(c.model('n').toJSON());
+                expect(placesOf(c.mine('n'))).toEqual(inModel);
+                outlines.push(inModel);
+                c.close();
+                c = null;
+            }
+            expect(outlines[1]).toEqual(outlines[0]);
+        });
 });
 
 test('typing the first left sidebearing again takes the offset back', async () => {

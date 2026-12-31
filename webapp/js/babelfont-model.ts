@@ -4821,7 +4821,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 drawing.removeShape(shapeIndex);
                 let insertAt = shapeIndex;
                 for (const c of expanded) {
-                    drawing.insertShapeAt(
+                    drawing._insertShownPathAt(
                         insertAt,
                         expandedContourToPathData(c)
                     );
