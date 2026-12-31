@@ -3359,6 +3359,116 @@ export function snapshotRustDocPart<T>(value: T): T {
     return isLarge ? value : snapshotRustDocProxy(value);
 }
 
+function isViewOf(
+    value: object,
+    handle: number,
+    path: readonly (string | number)[]
+): boolean {
+    if (getRustDocHandle(value) !== handle) return false;
+    const viewPath = getRustDocPath(value);
+    return (
+        viewPath?.length === path.length &&
+        path.every((part, i) => viewPath[i] === part)
+    );
+}
+
+/** Whether `next` says what is stored at `path`, given as `stored`. */
+function isSameStoredValue(
+    stored: unknown,
+    next: unknown,
+    handle: number,
+    path: (string | number)[]
+): boolean {
+    if (stored === next) return true;
+    if (
+        typeof stored !== 'object' ||
+        typeof next !== 'object' ||
+        stored === null ||
+        next === null
+    )
+        return false;
+    // A new drawing holds views of the parts that weren’t edited.
+    if (isViewOf(next, handle, path)) return true;
+    if (Array.isArray(stored) !== Array.isArray(next)) return false;
+    const sameAt = (key: string | number, a: unknown, b: unknown): boolean => {
+        path.push(key);
+        const isSame = isSameStoredValue(a, b, handle, path);
+        path.pop();
+        return isSame;
+    };
+    if (Array.isArray(stored)) {
+        const other = next as unknown[];
+        return (
+            stored.length === other.length &&
+            stored.every((item, i) => sameAt(i, item, other[i]))
+        );
+    }
+    const a = stored as Record<string, unknown>;
+    const b = next as Record<string, unknown>;
+    let count = 0;
+    for (const key of Object.keys(b)) {
+        const value = b[key];
+        if (value === undefined) continue;
+        count += 1;
+        if (!sameAt(key, a[key], value)) return false;
+    }
+    return Object.keys(a).length === count;
+}
+
+/** Write the entries of `next` that differ from the stored object. */
+function writeChangedEntries(
+    stored: Record<string, unknown>,
+    next: Record<string, unknown>,
+    sameEntry: (key: string) => boolean
+): void {
+    for (const key of Object.keys(stored)) {
+        if (next[key] === undefined) delete stored[key];
+    }
+    for (const key of Object.keys(next)) {
+        if (next[key] !== undefined && !sameEntry(key)) stored[key] = next[key];
+    }
+}
+
+/**
+ * Make the stored drawing `drawings[index]` equal `next`, writing only what
+ * differs: a `format_specific` can take megabytes, and WebAssembly memory is
+ * never given back, so an edit of a point must not send it through again.
+ * It is compared, and written, entry by entry.
+ */
+export function writeStoredDrawing(
+    drawings: unknown[],
+    index: number,
+    next: object
+): void {
+    const stored = drawings[index] as Record<string, unknown> | undefined;
+    const handle = getRustDocHandle(stored);
+    const path = getRustDocPath(stored);
+    if (!stored || handle === null || path === null) {
+        drawings[index] = next;
+        return;
+    }
+    const backend = getRustDocBackend();
+    const fields = next as Record<string, unknown>;
+    writeChangedEntries(stored, fields, (key) => {
+        const value = fields[key];
+        const fieldPath = [...path, key];
+        const cached = readCachedPlainAtPath(backend, handle, fieldPath);
+        const storedValue = cached.hit ? cached.value : stored[key];
+        if (key !== 'format_specific' || !storedValue || !value)
+            return isSameStoredValue(storedValue, value, handle, fieldPath);
+        if (isViewOf(value, handle, fieldPath)) return true;
+        const storedEntries = storedValue as Record<string, unknown>;
+        const entries = value as Record<string, unknown>;
+        writeChangedEntries(storedEntries, entries, (entry) =>
+            isSameStoredValue(storedEntries[entry], entries[entry], handle, [
+                ...fieldPath,
+                entry
+            ])
+        );
+        return true;
+    });
+}
+
 /**
  * Compute a drawing's canonical fingerprint directly in RustDocStore without
  * materializing full glyph/drawing JSON on the JS heap (CW-88).
@@ -4105,10 +4215,18 @@ class RustDocObjectView
                 configurable: true
             };
         }
-        if (!backend.doc_has_path(handle, encodePath([...this.path, prop])))
+        // A drawing isn’t cached whole, but its fields are, and the value
+        // below reads them anyway; asking the document walks the outline.
+        const childPath = [...this.path, prop];
+        const field = readCachedPlainAtPath(backend, handle, childPath);
+        if (
+            field.hit
+                ? field.value === undefined
+                : !backend.doc_has_path(handle, encodePath(childPath))
+        )
             return undefined;
         return {
-            value: readValueOrProxy(backend, handle, [...this.path, prop]),
+            value: readValueOrProxy(backend, handle, childPath),
             writable: true,
             enumerable: true,
             configurable: true

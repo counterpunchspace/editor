@@ -24,6 +24,7 @@ import {
     getRustDocHandle,
     getRustDocMetaRevision,
     getRustDocTopologyRevision,
+    writeStoredDrawing,
     isSandboxWriteGuardActive,
     publishSharedPreviewGlyphs,
     snapshotRustDocProxy,
@@ -8151,9 +8152,7 @@ class FontManager {
                 );
                 return null;
             }
-            // PM-27: Single RustDoc WASM write instead of ~30-40 Proxy field
-            // crossings across stored + model writeback.
-            glyph.layers[layerIdx] = drawingDataCopy;
+            writeStoredDrawing(glyph.layers, layerIdx, drawingDataCopy);
             const modelDrawing = this.currentFont?.fontModel
                 ?.findGlyph(glyphName)
                 ?.findDrawingById(drawingId);
