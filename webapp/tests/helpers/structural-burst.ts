@@ -832,6 +832,8 @@ const drawnBy = (structure: string): string =>
     JSON.stringify(
         shapesOf(structure).map(({ k, c, t, s }) => ({ k, c, t, s }))
     );
+const shapeIds = (structure: string): string[] =>
+    shapesOf(structure).map(({ id }) => id);
 const contentOf = (structure: string): string =>
     JSON.stringify(shapesOf(structure));
 
@@ -1083,10 +1085,21 @@ export function checkStructuralBurst(
         const builtOn = [...structures.values()].filter((entry) =>
             ancestry(entry.item).has(item)
         );
+        const isRemovalInEffect = (): boolean => {
+            const before = structures.get(own.base ?? '')?.structure;
+            if (!before || !current) return !current;
+            const [after, now] = [own.structure, current.structure].map(
+                (structure) => new Set(shapeIds(structure))
+            );
+            return shapeIds(before).every(
+                (id) => after.has(id) || !now.has(id)
+            );
+        };
         const isRight =
             reason === null ||
             (reason === 'nothing-changed' &&
                 (!base || contentOf(base) === contentOf(own.structure))) ||
+            (reason === 'already-removed' && isRemovalInEffect()) ||
             (reason === 'same-result' &&
                 (!current ||
                     builtOn.some(

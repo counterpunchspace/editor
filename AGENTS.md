@@ -180,7 +180,7 @@ Do it in the same change. Never hand-edit generated docs.
     - `history-take-back-unmatched`: a window received a take-back for an entry it never had.
     - `history-take-back-unsupported`: a window’s engine can’t take back history entries, so its history may still list the entry.
     - `structural-edit-lost`: a simultaneous edit replaced this user’s structural edit of a drawing, with the author’s window, the commit, the lost entries and the cause (`structural-edit-watch.ts`).
-    - `structural-edit-loss-suppressed`: such an edit lost, and the user isn’t told, with the reason: `nothing-changed` (it had been undone), `same-result` (someone else made the same edit; the watch goes on through theirs), `seen-by-deleter` (who deleted the drawing had seen the edit), or `glyph-not-loaded` (the glyph was deleted before this window had loaded it).
+    - `structural-edit-loss-suppressed`: such an edit lost, and the user isn’t told, with the reason: `nothing-changed` (it had been undone), `same-result` (someone else made the same edit; the watch goes on through theirs), `already-removed` (it only removed shapes, and they are gone), `seen-by-deleter` (who deleted the drawing had seen the edit), or `glyph-not-loaded` (the glyph was deleted before this window had loaded it).
     - `structural-edit-watch-failed`: the watch itself threw and can’t tell whether an edit was lost; the update it looked at still applies. Every Jest test that records one fails (`webapp/tests/setup.js`).
     - `structural-edits-unwatched`: edits the watch no longer follows, with the reason.
     - `structural-edit-update-unreadable`: an update whose structures the watch couldn’t read.

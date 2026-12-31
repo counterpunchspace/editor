@@ -157,6 +157,43 @@ describe.each([
         expect(outline(reports[0].shapes)).toEqual(outline(mine));
     });
 
+    test.each([
+        ['is gone with it: no loss', [], 'added', 0],
+        ['and more: a loss', [EDITS.insertNode.apply], 'added', 1],
+        ['that is still there: a loss', [], 'q', 1],
+        ['that both removed: a loss', [], 'q', 1, 'deleteContour']
+    ])(
+        'after a compacted catch-up, a removed contour %s',
+        (_what, more, removed, count, theirs = 'reverse') => {
+            const [a, b] = openPair(true);
+            const c = openWindow(
+                'C',
+                a.engine.encodeDocumentSet(),
+                high ? 950 : 50
+            );
+            edit(a, EDITS.smooth.apply);
+            deliver(a, b);
+            edit(b, EDITS.addContour.apply);
+            use(c);
+            // It never sees what the drawing was before the contour came.
+            c.engine.applyDocumentCatchUp(GLYPH, compacted(glyphState(b)));
+            edit(c, (d) => {
+                const index = d.data.shapes.findIndex(({ id }) =>
+                    removed === 'q' ? id === 'q' : !/^(p|q|c1)$/.test(id)
+                );
+                d.removeShape(index);
+            });
+            for (const change of more) edit(c, change);
+            edit(a, EDITS[theirs].apply);
+            deliver(a, c);
+            expect(EDITS[theirs].present(stored(c))).toBe(true);
+            expect(stored(c)).toEqual(stored(a));
+            expect(reports.map(({ windowId }) => windowId)).toEqual(
+                Array(count).fill('C')
+            );
+        }
+    );
+
     test('a catch-up that was built on the edit reports nothing', () => {
         const [a, b] = openPair(high);
         edit(a, EDITS.insertNode.apply);
