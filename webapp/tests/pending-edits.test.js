@@ -409,6 +409,30 @@ describe('CT-140: replacing a cloud font that is still sending', () => {
         expect(dialog()).toBeNull();
     });
 
+    test('asks about text typed during the wait', async () => {
+        const font = window.fontManager.currentFont;
+        const allowed = pendingEdits.mayReplaceCurrentFont();
+        await settle();
+        const field = typeInto('typed late', () =>
+            font.documentState.noteChange()
+        );
+        status = 'disconnected';
+        font.documentState.matchSource();
+        while (!dialog()) await settle();
+        expect(document.activeElement).not.toBe(field);
+        document.querySelector('[data-action="cancel"]').click();
+        expect(await allowed).toBe(false);
+        expect(font.documentState.isUnsaved).toBe(true);
+    });
+
+    test('keeps a font opened during the wait', async () => {
+        const allowed = pendingEdits.mayReplaceCurrentFont();
+        await settle();
+        window.fontManager.currentFont = dirtyFont({ path: '/Other.ufo' });
+        expect(await allowed).toBe(false);
+        expect(dialog()).toBeNull();
+    });
+
     test.each([
         ['at once when offline', 'disconnected', 0],
         ['after a moment when the cloud doesn’t answer', 'syncing', 2000]

@@ -432,6 +432,20 @@ function commitOwnPendingEditsNow(): boolean {
     );
 }
 
+/** Commit what is still being typed or moved; whether edits are missing. */
+async function commitOrReportMissing(): Promise<boolean> {
+    let isMissingEdits = false;
+    try {
+        await flushPendingEdits();
+    } catch (error) {
+        // They may never arrive, so the user decides, as for other changes.
+        isMissingEdits = true;
+        showNotice(`Not every change is in the font: ${messageToShow(error)}`);
+    }
+    // Known to be missing, but they could still come: ask all the same.
+    return isMissingEdits || lacksEditsOfLinkedWindows();
+}
+
 const CLOUD_SEND_WAIT_MS = 2000;
 
 /**
@@ -440,7 +454,6 @@ const CLOUD_SEND_WAIT_MS = 2000;
  * the cloud doesn’t answer, the caller asks the user.
  */
 async function waitForCloudSends(font: OpenedFont): Promise<void> {
-    if (!font.isCloudBacked()) return;
     const deadline = performance.now() + CLOUD_SEND_WAIT_MS;
     while (
         window.fontManager?.currentFont === font &&
@@ -458,19 +471,21 @@ async function waitForCloudSends(font: OpenedFont): Promise<void> {
  * true only when nothing would be lost, or the user chose to lose it.
  */
 export async function mayReplaceCurrentFont(): Promise<boolean> {
-    let isMissingEdits = false;
-    try {
-        await flushPendingEdits();
-    } catch (error) {
-        // They may never arrive, so the user decides, as for other changes.
-        isMissingEdits = true;
-        showNotice(`Not every change is in the font: ${messageToShow(error)}`);
-    }
-    // Known to be missing, but they could still come: ask all the same.
-    isMissingEdits ||= lacksEditsOfLinkedWindows();
+    let isMissingEdits = await commitOrReportMissing();
     const manager = window.fontManager;
     const font = manager?.currentFont;
-    if (font && !isMissingEdits) await waitForCloudSends(font);
+    if (
+        font?.isCloudBacked?.() &&
+        !isMissingEdits &&
+        manager.hasUnsyncedChanges?.(font)
+    ) {
+        await waitForCloudSends(font);
+        // The user could go on meanwhile: open another font, or begin an
+        // edit that isn’t in the font yet.
+        if (manager.currentFont !== font) return false;
+        isMissingEdits = await commitOrReportMissing();
+        if (manager.currentFont !== font) return false;
+    }
     if (!font || !(isMissingEdits || manager.hasUnsyncedChanges?.(font)))
         return true;
     const choice = await showUnsavedChangesDialog(font.name || 'Untitled');
