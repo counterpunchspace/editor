@@ -302,6 +302,8 @@ import {
     promoteNodeToSmoothWhenEligible,
     splitOpenPathNodeArray,
     connectOpenPathNodeArrays,
+    joinOpenPathData,
+    mergeOpenPathEnds,
     deleteNodeFromNodeArray,
     getAdjacentPathDescriptors,
     isCurveSegmentDescriptor,
@@ -5256,12 +5258,10 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
      */
     _closeOpenPathByMerge(): boolean {
         return this._mutateClosedPathState(false, 2, true, (nodeArray) => {
-            const nextNodes = nodeArray
-                .slice(0, -1)
-                .map((node) => cloneNodeData(node));
-            // The first node takes over the last one’s curve.
-            nextNodes[0].nodetype = nodeArray[nodeArray.length - 1].nodetype;
-            const normalizedNodes = normalizePathNodeArray(nextNodes, true);
+            const normalizedNodes = normalizePathNodeArray(
+                mergeOpenPathEnds(nodeArray),
+                true
+            );
             if (!normalizedNodes.length) return null;
             if (normalizedNodes[0].nodetype === 'Move') {
                 normalizedNodes[0] = cloneNodeData(normalizedNodes[0], {
@@ -5316,6 +5316,9 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             const splitNodes = splitOpenPathNodeArray(nodeArray, nodeIndex);
             if (!splitNodes) return null;
             const oldNodes = nodeArray.map((node) => cloneNodeData(node));
+            // Both parts are drawn the way the path was.
+            const { format_specific } = cloneJsonValue(this.toJSON());
+            const penData = readPathPenData(format_specific);
             this._commitNodes(oldNodes, splitNodes.firstNodes);
             if (splitNodes.secondNodes.length > 0) {
                 splitNodes.secondNodes[0] = cloneNodeData(
@@ -5324,10 +5327,23 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 );
             }
             for (const node of splitNodes.secondNodes) ensureNodeId(node);
+            const data = penData
+                ? writePathPenDataToFormatSpecific(
+                      format_specific,
+                      syncPenPointsForNodeMutation(
+                          penData,
+                          oldNodes,
+                          false,
+                          splitNodes.secondNodes,
+                          false
+                      )
+                  )
+                : format_specific;
             return {
                 id: generateStableId(),
                 nodes: splitNodes.secondNodes,
-                closed: false
+                closed: false,
+                ...(data && { format_specific: data })
             };
         });
     }
@@ -9418,11 +9434,20 @@ export class Drawing extends ArrayElementBase {
                 sourceShapeIndex,
                 targetShapeIndex
             );
+            const data = joinOpenPathData(
+                { ...sourcePathData, edge: sourceEdge },
+                { ...targetPathData, edge: targetEdge },
+                connectedNodes.nodes,
+                connectedNodes.boundaryNodeIndex
+            );
             const connectedShape: Babelfont.Shape = {
+                ...targetPathData,
+                ...sourcePathData,
                 id: sourcePathData.id || generateStableId(),
                 nodes: connectedNodes.nodes,
                 closed: false
             };
+            if (data) connectedShape.format_specific = data;
             if (!this.data.shapes) return null;
             const previousShapes = cloneJsonValue(
                 this.data.shapes

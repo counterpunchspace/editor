@@ -8,6 +8,7 @@ const clipboard = require('../../js/clipboard');
 const {
     AT,
     COMMANDS,
+    connect,
     openStructuralCanvas,
     points,
     select
@@ -664,6 +665,24 @@ const EDITS = [
                 hover: () => {},
                 ...options
             });
+        }
+    },
+    {
+        name: 'connect a path with a pen path',
+        prepare: withPen,
+        gone: ['tail', 'open3'],
+        writes: ['open'],
+        run: (c) => connect(c, [AT.open, 'end'], [AT.tail, 'start'])
+    },
+    {
+        name: 'split a pen path',
+        prepare: withPen,
+        writes: ['tail'],
+        run: (c) => {
+            c.editor.cutPathAtNode(
+                points(PENNED, 1)[0],
+                c.editor.beginCanvasEdit()
+            );
         }
     },
     // Other kinds of drawings.

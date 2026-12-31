@@ -15,6 +15,9 @@ import { lruGet, lruSet } from './type-guards';
 
 export const PEN_DATA_KEY = 'com.counterpunch.pen';
 export const GLYPHS_ATTR_KEY = 'com.schriftgestalt.Glyphs.attr';
+export const GLYPHS_USER_DATA_KEY = 'com.schriftgestalt.Glyphs.userData';
+/** In a node’s user data: the pen points Glyphs has on a stroked path. */
+export const PEN_POINTS_KEY = 'penPoints';
 export const MAX_PEN_ANGLE_DEG = 60;
 export const MIN_PEN_TENSION = 0.2;
 export const MAX_PEN_TENSION = 2.5;

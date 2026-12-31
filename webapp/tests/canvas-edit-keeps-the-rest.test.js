@@ -17,24 +17,18 @@ const {
  * Wrong today, by route and by group of tests. Each runs as `test.failing`:
  * fix the route and take its line out.
  */
-const JOINED =
-    'the joined contour has none of the two contours’ own data: stroke, pen, other apps’ data';
-const JOINED_NODE =
-    'the joined node has the id of one and the data of the other';
 const MOVED_NODE =
     'a node that goes to another contour loses the data someone else gave it meanwhile';
 const WRONG_TODAY = {
     'connect two open paths': {
-        alone: JOINED,
-        unseen: JOINED_NODE,
         atOnce: MOVED_NODE
     },
     'connect two open paths, both turned round': {
-        alone: JOINED,
-        unseen: JOINED_NODE,
         atOnce: MOVED_NODE
     },
+    'connect a path with a pen path': { atOnce: MOVED_NODE },
     'split an open path': { atOnce: MOVED_NODE },
+    'split a pen path': { atOnce: MOVED_NODE },
     'slide a smooth point along its curve': {
         alone: 'the point and its handles are made anew, without their data (pen points, other apps’ data)'
     },
@@ -42,11 +36,9 @@ const WRONG_TODAY = {
         during: 'with a component selected, any remote edit stops the scaling where it was'
     }
 };
-/** Items whose own data the route replaces, on purpose or see above. */
+/** Items whose own data the route replaces on purpose. */
 const DATA_REPLACED = {
     'replace a contour in place': /square\d/,
-    'connect two open paths': /open$/,
-    'connect two open paths, both turned round': /open$/,
     'slide a smooth point along its curve': /round\d/
 };
 

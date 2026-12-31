@@ -637,6 +637,7 @@ module.exports = {
     MOVES,
     AT,
     COMMANDS,
+    connect,
     insertPoint,
     menu,
     remove,
