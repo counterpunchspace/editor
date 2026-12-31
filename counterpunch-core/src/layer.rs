@@ -812,8 +812,68 @@ impl FontLayer {
 
     /// Apply a `FontDelta` onto `self` (used when promoting a speculative clone to live).
     pub fn apply_delta(&mut self, incoming: &FontDelta) {
+        let reorders = incoming.glyph_order.is_some()
+            || incoming
+                .glyphs
+                .iter()
+                .any(|(name, glyph)| glyph.is_some() && self.get_glyph(name).is_none());
+        let before = reorders.then(|| self.glyph_order());
         self.delta.merge_from(incoming);
+        if let Some(before) = before {
+            self.keep_glyphs_in_order(&before, incoming);
+        }
         self.compact_unique_parents();
+    }
+
+    /// CT-142: The incoming order knows only the glyphs of the copy it comes from.
+    /// Glyphs added or renamed here since then keep their place, and the glyphs
+    /// the delta brings back are listed again, so none of them leaves the font.
+    fn keep_glyphs_in_order(&mut self, before: &[SmolStr], incoming: &FontDelta) {
+        let mut listed: Vec<SmolStr> = self.glyph_order();
+        listed.retain(|name| self.get_glyph(name).is_some());
+        let known: HashSet<&SmolStr> = listed.iter().collect();
+
+        // Each goes behind the glyph it followed, or, if that one is gone (the
+        // copy may list it under a new name), before the next one.
+        let mut before_name: HashMap<&SmolStr, Vec<&SmolStr>> = HashMap::new();
+        let mut after_name: HashMap<Option<&SmolStr>, Vec<&SmolStr>> = HashMap::new();
+        let mut previous = None;
+        let mut previous_gone = false;
+        let mut waiting: Vec<&SmolStr> = Vec::new();
+        for name in before {
+            if known.contains(name) {
+                before_name.insert(name, std::mem::take(&mut waiting));
+                previous = Some(name);
+                previous_gone = false;
+            } else if self.get_glyph(name).is_none() {
+                previous_gone = true;
+            } else if previous_gone {
+                waiting.push(name);
+            } else {
+                after_name.entry(previous).or_default().push(name);
+            }
+        }
+        let was_listed: HashSet<&SmolStr> = before.iter().collect();
+        let mut returned: Vec<&SmolStr> = incoming
+            .glyphs
+            .iter()
+            .filter(|(name, glyph)| {
+                glyph.is_some() && !known.contains(name) && !was_listed.contains(name)
+            })
+            .map(|(name, _)| name)
+            .collect();
+        returned.sort();
+
+        let mut order: Vec<SmolStr> = Vec::with_capacity(listed.len());
+        order.extend(after_name.remove(&None).into_iter().flatten().cloned());
+        for name in &listed {
+            order.extend(before_name.remove(name).into_iter().flatten().cloned());
+            order.push(name.clone());
+            order.extend(after_name.remove(&Some(name)).into_iter().flatten().cloned());
+        }
+        order.extend(waiting.into_iter().cloned());
+        order.extend(returned.into_iter().cloned());
+        *self.glyph_order_mut() = order;
     }
 
     /// Build a zero-copy `SharedUnifiedFont` view over this layer, sharing
