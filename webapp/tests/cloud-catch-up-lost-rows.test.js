@@ -302,3 +302,27 @@ describe('a collaborator’s change of several glyphs while the glyph loads', ()
         expect(nodeX(mine, 'q1')).toBe(477);
     });
 });
+
+describe('a collaborator’s row just before this window’s own', () => {
+    test('is fetched once the room answers again', async () => {
+        const [mine, theirs] = openPair(true);
+        const room = new GlyphRoom(mine.engine.encodeDocumentState(GLYPH));
+        global.fetch = (url, options) => room.fetch(url, options);
+        rememberLoadedDocumentLogCursor(mine.engine, GLYPH, 1, 'test');
+        const session = sessionFor(mine);
+        // One catch-up gives up after eight answers like this one.
+        let gets = 0;
+        room.onGet = async () =>
+            (gets += 1) <= 8 ? json(503, { error: 'busy' }) : null;
+
+        for (const update of moveNode(theirs, 1, 477)) room.append(update);
+        moveNode(mine, 2, 520);
+        await session.flushPendingHttpPublishes();
+        const until = Date.now() + 15000;
+        while (nodeX(mine, 'q1') !== 477 && Date.now() < until)
+            await new Promise((resolve) => setTimeout(resolve, 100));
+
+        expect(gets).toBeGreaterThanOrEqual(8);
+        expect(nodeX(mine, 'q1')).toBe(477);
+    }, 30000);
+});
