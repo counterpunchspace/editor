@@ -5084,6 +5084,41 @@ describe('relayPeerWindowUpdateToCloud never drops a linked-window edit', () => 
         done();
     });
 
+    it('says the room has every edit only once no relay is under way', async () => {
+        const { done } = setUp(true);
+        let settle;
+        const plugin = fakePlugin({
+            _liveSession: {
+                relayForwardedUpdate: () =>
+                    new Promise((resolve) => (settle = resolve))
+            },
+            _relaysUnderway: 0,
+            getAssetConnectionStatus: () => 'connected',
+            getAssetConnectionDetail: () => undefined,
+            getAssetPendingSyncCount: () => 0,
+            getAssetTransferActivity: () => undefined,
+            getAssetWalHealth: () => undefined,
+            _assetNoticeByAssetId: new Map(),
+            _offlineEditLimit: { level: 'none' },
+            _sessionAllowsMutation: () => true,
+            _engineReadOnlyReason: () => null
+        });
+        const roomHasAllEdits = () =>
+            plugin._buildRelayConnectionState('asset-1').roomHasAllEdits;
+        expect(roomHasAllEdits()).toBe(true);
+
+        const relayed = plugin.relayPeerWindowUpdateToCloud(
+            new Uint8Array([1]),
+            { id: 'x' },
+            'glyph:A'
+        );
+        expect(roomHasAllEdits()).toBe(false);
+        settle(true);
+        await relayed;
+        expect(roomHasAllEdits()).toBe(true);
+        done();
+    });
+
     it('queues a relay behind edits still kept from the reconnect', async () => {
         const { done } = setUp(true);
         const plugin = fakePlugin();
