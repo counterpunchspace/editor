@@ -5129,6 +5129,10 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 incomingHandleIndex = 1;
             } else {
                 const cloned = nodeArray.map((node) => cloneNodeData(node));
+                // The pen shows a lone start node smooth while its handle is
+                // pulled out; the start of an open path isn’t.
+                if (cloned.length === 1 && cloned[0].smooth)
+                    cloned[0].smooth = false;
                 if (smoothPreviousTip && cloned.length > 1) {
                     const prevTip = cloned[cloned.length - 1];
                     const prevNeighbor = cloned[cloned.length - 2];

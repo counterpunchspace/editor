@@ -14544,7 +14544,15 @@ describe('GlyphCanvas anchor movement', () => {
                         return {
                             findDrawingById: jest.fn((drawingId) =>
                                 drawingId === 'layer-1'
-                                    ? { id: 'layer-1' }
+                                    ? {
+                                          id: 'layer-1',
+                                          toJSON: () => ({
+                                              id: 'layer-1',
+                                              width: 500,
+                                              shapes: [],
+                                              anchors: []
+                                          })
+                                      }
                                     : null
                             )
                         };
@@ -14610,7 +14618,7 @@ describe('GlyphCanvas anchor movement', () => {
         };
 
         try {
-            canvas.outlineEditor._syncCurrentGlyphToYDoc(
+            canvas.outlineEditor.commitCanvasCopyEdit(
                 'Drag anchor',
                 undefined,
                 undefined,
@@ -14951,7 +14959,7 @@ describe('GlyphCanvas anchor movement', () => {
         };
 
         try {
-            canvas.outlineEditor._syncCurrentGlyphToYDoc(
+            canvas.outlineEditor.commitCanvasCopyEdit(
                 'Drag component',
                 undefined,
                 undefined,
@@ -15090,7 +15098,7 @@ describe('GlyphCanvas anchor movement', () => {
                     : sourceTarget;
 
             step = 'commit current glyph to ydoc';
-            canvas.outlineEditor._syncCurrentGlyphToYDoc(
+            canvas.outlineEditor.commitCanvasCopyEdit(
                 'Drag anchor',
                 undefined,
                 undefined,
@@ -15233,7 +15241,7 @@ describe('GlyphCanvas anchor movement', () => {
         };
 
         try {
-            canvas.outlineEditor._syncCurrentGlyphToYDoc(
+            canvas.outlineEditor.commitCanvasCopyEdit(
                 'Drag point',
                 undefined,
                 undefined,

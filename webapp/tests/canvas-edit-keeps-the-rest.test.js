@@ -17,6 +17,9 @@ const {
  * Wrong today, by route and by group of tests. Each runs as `test.failing`:
  * fix the route and take its line out.
  */
+// Node data is stored under its contour (`shapeDataById.<id>._nodeFormatSpecific`),
+// and the node is in another one afterwards. Storing it by node id would be a
+// new room format.
 const MOVED_NODE =
     'a node that goes to another contour loses the data someone else gave it meanwhile';
 const WRONG_TODAY = {

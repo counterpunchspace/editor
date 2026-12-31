@@ -1717,7 +1717,7 @@ async function commitAAdieresisEditorEdit(
                 kind === 'anchor'
                     ? outlineEditor._buildAnchorDesc?.(true)
                     : outlineEditor._buildNodeDesc?.(true);
-            outlineEditor._syncCurrentGlyphToYDoc(
+            outlineEditor.commitCanvasCopyEdit(
                 kind === 'anchor' ? 'Drag anchor' : 'Drag point',
                 beforeDescription,
                 afterDescription,
