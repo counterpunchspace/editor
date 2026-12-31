@@ -66,7 +66,7 @@ function formatVars(vars) {
         .join('\n');
 }
 
-async function main() {
+async function buildCss() {
     const globalVars = flattenTokens(tokens.global);
     const darkColorVars = flattenTokens(tokens.dark?.colors || {});
     const lightColorVars = flattenTokens(tokens.light?.colors || {});
@@ -98,6 +98,12 @@ ${formatVars(lightColorVars)}
         ...prettierConfig,
         filepath: outputPath
     });
+    return { formattedCss, globalVars, darkColorVars, lightColorVars };
+}
+
+async function main() {
+    const { formattedCss, globalVars, darkColorVars, lightColorVars } =
+        await buildCss();
 
     fs.writeFileSync(outputPath, formattedCss);
     console.log(`Generated ${outputPath}`);
@@ -106,7 +112,11 @@ ${formatVars(lightColorVars)}
     console.log(`  - ${lightColorVars.length} light theme tokens`);
 }
 
-main().catch((error) => {
-    console.error(error);
-    process.exit(1);
-});
+module.exports = { buildCss };
+
+if (require.main === module) {
+    main().catch((error) => {
+        console.error(error);
+        process.exit(1);
+    });
+}

@@ -10,15 +10,16 @@
         "editor_harfbuzz_cl": "0 1 2 3 4 5 12 12 11 11 9 9 8 6 6",
         "editor_harfbuzz_dx": "0 0 0 0 0 0 -5 0 41 0 86 0 0 151 0",
         "editor_harfbuzz_dy": "0 0 0 0 0 0 288 0 -96 0 17 0 0 14 0",
-        "editor_harfbuzz_gids": "9 32 24 24 30 14 5 3 36 26 34 8 11 34 23",
+        "editor_harfbuzz_gids": "3 2 4 4 5 31 37 10 34 13 36 20 22 36 28",
         "editor_harfbuzz_glyph_names": "h e l l o space fathatan-ar alef-ar.short.fina dotbelow-ar behDotless-ar.medi fatha-ar hah-ar.init reh-ar.fina fatha-ar meem-ar.init",
         "editor_isAnimating": false,
         "editor_isInterpolating": false,
         "editor_line_height": 100,
         "editor_mode": "edit",
+        "editor_opentype_feature_overrides": {},
         "editor_opentype_features_in_subset": {
             "dlig": false,
-            "liga": false,
+            "liga": true,
             "pnum": false,
             "ss01": false,
             "ss04": false,
@@ -27,7 +28,6 @@
         "editor_opentype_features_not_in_subset": {
             "case": false,
             "frac": false,
-            "locl": false,
             "ordn": false,
             "sinf": false,
             "ss02": false,
@@ -38,6 +38,7 @@
             "sups": false,
             "zero": false
         },
+        "editor_opentype_language": null,
         "editor_text_align": "left",
         "editor_text_buffer": "hello مَرحَباً",
         "editor_variation_location": {

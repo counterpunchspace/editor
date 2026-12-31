@@ -10,12 +10,13 @@
         "editor_harfbuzz_cl": "0 1 2 3 4 5 6 7 8 9 10 11",
         "editor_harfbuzz_dx": "0 0 0 0 0 0 0 0 0 0 0 0",
         "editor_harfbuzz_dy": "0 0 0 0 0 0 0 0 0 0 0 0",
-        "editor_harfbuzz_gids": "2 14 5 7 4 10 8 13 9 12 6 1",
+        "editor_harfbuzz_gids": "1 2 7 3 12 10 6 5 13 9 8 11",
         "editor_harfbuzz_glyph_names": "H a m b u r g e v o n s",
         "editor_isAnimating": false,
         "editor_isInterpolating": false,
         "editor_line_height": 100,
         "editor_mode": "text",
+        "editor_opentype_feature_overrides": {},
         "editor_opentype_features_in_subset": {
             "ss03": false,
             "ss04": false,
@@ -25,8 +26,7 @@
             "case": false,
             "dlig": false,
             "frac": false,
-            "liga": false,
-            "locl": false,
+            "liga": true,
             "ordn": false,
             "pnum": false,
             "sinf": false,
@@ -38,6 +38,7 @@
             "tnum": false,
             "zero": false
         },
+        "editor_opentype_language": null,
         "editor_text_align": "left",
         "editor_text_buffer": "Hamburgevons",
         "editor_variation_location": {
