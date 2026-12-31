@@ -14,6 +14,10 @@ const {
     select
 } = require('./canvas-structural-commands');
 const { clone, transform } = require('./canvas-with-peer');
+const {
+    bakeFontDrawingOffsetsForExport,
+    stripDrawingOffsetFromWorkingCopy
+} = require('../../js/x-translation-utils');
 
 const TOOL = 'com.example.tool';
 const all = (contourIndex, count) =>
@@ -716,13 +720,29 @@ const EDITS = [
 
 const ROUTES = [...COMMANDS, ...EDITS];
 
-/** A canvas on a drawing full of data the editor doesn’t know. */
-async function openRoute(route, options = {}) {
+/** The drawing with its `offset` in the coordinates, as the canvas shows it. */
+const shown = (drawing) =>
+    bakeFontDrawingOffsetsForExport({ glyphs: [{ layers: [drawing] }] })
+        .glyphs[0].layers[0];
+/** The same outline, stored with an `offset`, as a left sidebearing edit does. */
+const storeWithOffset = (layer, offset) =>
+    Object.assign(
+        layer,
+        clone(stripDrawingOffsetFromWorkingCopy({ ...layer, offset }))
+    );
+
+/**
+ * A canvas on a drawing full of data the editor doesn’t know. `offsets` has a
+ * stored offset by drawing id.
+ */
+async function openRoute(route, { offsets, ...options } = {}) {
     const c = openStructuralCanvas({
         ...options,
         decorate(glyphs) {
             if (route.glyph) addOtherDrawings(glyphs);
             glyphs[0].layers.forEach(addTheRest);
+            for (const layer of offsets ? glyphs[0].layers : [])
+                storeWithOffset(layer, offsets[layer.id]);
         }
     });
     // There is no compile worker: fetching an interpolated drawing fails.
@@ -751,5 +771,6 @@ module.exports = {
     itemsOf,
     openRoute,
     runRoute,
+    shown,
     theirEdits
 };

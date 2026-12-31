@@ -101,6 +101,7 @@ import {
     buildInterpolationRustBatchOperations,
     cloneJsonValue,
     cloneSerializableHistoryValue,
+    shownShapeData,
     withSuppressedModelRecording,
     withSuppressedMetricsKeyRecompute,
     workerBatchHasEdits,
@@ -653,6 +654,20 @@ const getComponentShapeData = (shape: any): any => {
         return shape.Component;
     return shape;
 };
+
+/** The shapes and anchors of a stored drawing, as the canvas copy holds them. */
+function shownContents(
+    stored: Babelfont.Layer
+): Required<Pick<Babelfont.Layer, 'shapes' | 'anchors'>> {
+    const { shapes, anchors } = applyDrawingOffsetToWorkingCopy(
+        cloneJsonValue({
+            offset: stored.offset,
+            shapes: stored.shapes ?? [],
+            anchors: stored.anchors ?? []
+        })
+    );
+    return { shapes, anchors };
+}
 
 const DRAWING_LOCATION_MATCH_EPSILON = 0.01;
 
@@ -4019,7 +4034,8 @@ export class OutlineEditor {
         selectedShapeIndexes.forEach((shapeIndex) => {
             const shape = sourceDrawing.shapes?.[shapeIndex];
             if (!shape) return;
-            if (shape.isPath?.()) pathData.push(shape.asPath().toJSON());
+            if (shape.isPath?.())
+                pathData.push(shownShapeData(shape.asPath()) as Babelfont.Path);
             else if (shape.isComponent?.()) {
                 const component = shape.asComponent();
                 componentShapes.push({
@@ -4033,30 +4049,6 @@ export class OutlineEditor {
             }
         });
         if (pathData.length === 0 && componentShapes.length === 0) return false;
-        const sourceOffsetX =
-            typeof sourceDrawing.offset === 'number' &&
-            Number.isFinite(sourceDrawing.offset)
-                ? sourceDrawing.offset
-                : 0;
-        const targetOffsetX =
-            typeof targetDrawing.offset === 'number' &&
-            Number.isFinite(targetDrawing.offset)
-                ? targetDrawing.offset
-                : 0;
-        const pathOffsetDeltaX = sourceOffsetX - targetOffsetX;
-        const shiftNodesForTarget = (
-            nodes: Babelfont.Node[] | undefined
-        ): Babelfont.Node[] => {
-            const cloned = cloneJsonValue(nodes || []);
-            if (pathOffsetDeltaX === 0) return cloned;
-            for (const node of cloned) {
-                if (typeof node?.x === 'number' && Number.isFinite(node.x)) {
-                    const nextX = node.x + pathOffsetDeltaX;
-                    node.x = nextX === 0 ? 0 : nextX;
-                }
-            }
-            return cloned;
-        };
         const filteredOutlinePaths = targetDrawing.is_background
             ? this.collectFilteredOutlinePathsForBackground(
                   pathData,
@@ -4073,13 +4065,13 @@ export class OutlineEditor {
                     const path = targetDrawing.addPath(
                         Boolean(copiedPath.closed)
                     );
-                    path.nodes = shiftNodesForTarget(copiedPath.nodes);
+                    path.nodes = cloneJsonValue(copiedPath.nodes);
                 });
                 filteredOutlinePaths.forEach((finalPath) => {
                     const path = targetDrawing.addPath(
                         Boolean(finalPath.closed)
                     );
-                    path.nodes = shiftNodesForTarget(finalPath.nodes);
+                    path.nodes = cloneJsonValue(finalPath.nodes);
                 });
                 componentShapes.forEach((componentShape) => {
                     const added = targetDrawing.addComponent(
@@ -4445,7 +4437,7 @@ export class OutlineEditor {
                             drawing.removeShape(index);
                             let insertAt = index;
                             for (const c of contours || []) {
-                                drawing.insertShapeAt(
+                                drawing._insertShownPathAt(
                                     insertAt++,
                                     expandedContourToPathData(c)
                                 );
@@ -5216,7 +5208,7 @@ export class OutlineEditor {
                                 ].reverse())
                                     drawing.removeShape(shapeIndex);
                                 produced.forEach((path, offset) => {
-                                    drawing.insertShapeAt(
+                                    drawing._insertShownPathAt(
                                         insertAt + offset,
                                         this.booleanPathToShape(path)
                                     );
@@ -8375,11 +8367,7 @@ export class OutlineEditor {
             policy.reconcileFromStored.anchors &&
             storedJson
         ) {
-            currentDrawingData.anchors =
-                Array.isArray(storedJson.anchors) &&
-                storedJson.anchors.length > 0
-                    ? cloneJsonValue(storedJson.anchors)
-                    : [];
+            currentDrawingData.anchors = shownContents(storedJson).anchors;
         }
         if (
             reconciledStoredJson === null &&
@@ -16034,10 +16022,7 @@ export class OutlineEditor {
                 }
                 const addedShape = currentDrawingModel.addShape(clonedForModel);
                 if (currentDrawingData.shapes!.length === shapesBefore) {
-                    const clonedForData = cloneJsonValue(
-                        addedShape.toJSON()
-                    ) as Babelfont.Shape;
-                    currentDrawingData.shapes!.push(clonedForData);
+                    currentDrawingData.shapes!.push(shownShapeData(addedShape));
                 }
                 const newIndex = currentDrawingData.shapes!.length - 1;
                 indexMap.set(sourceIndex, newIndex);
@@ -21057,23 +21042,10 @@ export class OutlineEditor {
                         }
                     });
                     if (insertedNodeIndex !== null) {
-                        const activePathData = cloneJsonValue(
-                            activePath.toJSON()
-                        ) as Babelfont.Path;
-                        const activeShape =
-                            currentDrawingData.shapes?.[preview.shapeIndex];
-                        const activeContour = getPathShapeData(activeShape);
-                        if (
-                            activeContour &&
-                            typeof activeContour === 'object'
-                        ) {
-                            activeContour.nodes = activePathData.nodes.map(
-                                (node: Babelfont.Node) => ({ ...node })
-                            );
-                            activeContour.closed = Boolean(
-                                activePathData.closed
-                            );
-                        }
+                        this.syncCurrentContourDataFromModel(
+                            preview.pathIndex,
+                            preview.shapeIndex
+                        );
                         this.commitStructuralOutlineChange('Add point', {
                             reuseTransaction: true,
                             layerTargets: structuralDrawingTargets
@@ -23858,7 +23830,7 @@ export class OutlineEditor {
         const shape = currentDrawingData?.shapes?.[shapeIndex];
         const contour = getPathShapeData(shape);
         if (!currentDrawingData || !path) return;
-        const pathData = cloneJsonValue(path.toJSON()) as Babelfont.Path;
+        const pathData = shownShapeData(path) as Babelfont.Path;
         const normalizedNodes = pathData.nodes;
         const normalizedPathData: Babelfont.Path = {
             ...pathData,
@@ -27254,14 +27226,10 @@ export class OutlineEditor {
         if (policy.reconcileFromStored.width && storedWidth !== null)
             currentDrawingData.width = storedWidth;
         if (storedJson && policy.reconcileFromStored.anchors) {
-            currentDrawingData.anchors = Array.isArray(storedJson.anchors)
-                ? cloneJsonValue(storedJson.anchors)
-                : [];
+            currentDrawingData.anchors = shownContents(storedJson).anchors;
         }
         if (storedJson && policy.reconcileFromStored.shapes) {
-            currentDrawingData.shapes = Array.isArray(storedJson.shapes)
-                ? cloneJsonValue(storedJson.shapes)
-                : [];
+            currentDrawingData.shapes = shownContents(storedJson).shapes;
         }
         if (storedJson && policy.reconcileFromStored.guides) {
             currentDrawingData.guides = Array.isArray(storedJson.guides)

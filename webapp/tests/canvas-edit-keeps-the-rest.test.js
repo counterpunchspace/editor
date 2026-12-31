@@ -10,7 +10,8 @@ const {
     itemsOf,
     openRoute,
     runRoute,
-    theirEdits
+    theirEdits,
+    shown
 } = require('./helpers/canvas-edit-routes');
 
 /**
@@ -82,6 +83,22 @@ function comparable(drawing, before, replaced) {
     });
 }
 
+const rounded = (data) =>
+    JSON.parse(JSON.stringify(data), (_, value) =>
+        typeof value === 'number' ? Math.round(value * 1e6) / 1e6 : value
+    );
+const place = (transform) =>
+    Array.isArray(transform)
+        ? [transform.slice(4), [transform[0], transform[3]]]
+        : transform && [transform.translation, transform.scale];
+/** Where the canvas shows every item. */
+const onCanvas = () =>
+    rounded(
+        itemsOf(clone(c.editor.getCurrentDrawingDataFromStack())).map(
+            ({ x, y, pos, transform }) => [x, y, pos, place(transform)]
+        )
+    );
+
 const solo = new Map();
 /** The glyph before and after the route, without a collaborator. */
 async function alone(route) {
@@ -91,12 +108,14 @@ async function alone(route) {
         await runRoute(c, route);
         const after = inRoom(c.engine);
         const font = inFont();
+        const canvas = onCanvas();
         for (let step = 0; step < (route.undoSteps ?? 1); step++)
             await c.engine.undo();
         solo.set(route, {
             before,
             after,
             font,
+            canvas,
             undone: inRoom(c.engine)
         });
         c.close();
@@ -169,6 +188,36 @@ describe('alone', () => {
                     drawing[key]
                 ]);
         }
+    });
+});
+
+/** Without the pen points’ last position, a hint some commands store with the offset. */
+const withoutHints = (drawing) =>
+    JSON.parse(JSON.stringify(drawing), (key, value) =>
+        key === 'lastPos' ? undefined : value
+    );
+
+describe('in a drawing with a stored offset', () => {
+    // The outline is where it was; only its stored coordinates differ.
+    const offsets = { M1: 37, M2: -20, B1: 37, F1: 11 };
+    testRoutes('offset', ROUTES, async (route) => {
+        const run = await alone(route);
+        c = await openRoute(route, { offsets });
+        const before = inRoom(c.engine);
+        await runRoute(c, route);
+        const room = inRoom(c.engine);
+        for (const [id, drawing] of Object.entries(run.after)) {
+            const [is, should] = [room[id], drawing].map((side) =>
+                withoutHints(comparable(shown(side), run.before[id]))
+            );
+            expect([id, is]).toEqual([id, should]);
+        }
+        expect(inRoom(c.peer)).toEqual(room);
+        expect(inFont()).toEqual(room);
+        expect(onCanvas()).toEqual(run.canvas);
+        for (let step = 0; step < (route.undoSteps ?? 1); step++)
+            await c.engine.undo();
+        expect(inRoom(c.engine)).toEqual(before);
     });
 });
 
