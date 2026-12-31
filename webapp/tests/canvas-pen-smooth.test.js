@@ -115,4 +115,47 @@ describe('the smooth flag of the pen’s last node', () => {
         expectSmooth([false, true]);
         expect(c.mine('n').width).toBe(555);
     });
+
+    describe('a click on the smooth end of an existing path', () => {
+        beforeEach(() => {
+            click(0, 0, { to: [50, 50] });
+            click(100, 0, { to: [160, 0] });
+            release();
+            expectSmooth([false, true]);
+            // A click on the canvas selects the end first.
+            const end = c.mine('n').shapes[0].nodes.length - 1;
+            c.canvas.mouseX = 100;
+            c.canvas.mouseY = 0;
+            const point = { contourIndex: 0, nodeIndex: end };
+            c.editor.selectedPoints = [point];
+            c.editor.hoveredPointIndex = point;
+            const event = c.mouse(100, 0, { metaKey: true });
+            expect(
+                c.editor.handleCommandPathGesture(
+                    event,
+                    c.editor.beginCanvasEdit()
+                )
+            ).toBe(true);
+        });
+
+        test('makes it a corner in the room as well', async () => {
+            c.letRefreshRun();
+            await c.editor.onMouseUp(c.mouse(100, 0, { metaKey: true }));
+            expectSmooth([false, false]);
+            await c.engine.undo();
+            await c.refreshed();
+            expectSmooth([false, true]);
+        });
+
+        test('so does a click that ends with Escape', () => {
+            c.editor.abortActivePathDrawingSession();
+            expectSmooth([false, false]);
+        });
+
+        test('undoing that pen step leaves it smooth', () => {
+            c.editor.undoActivePathDrawingStep();
+            release();
+            expectSmooth([false, true]);
+        });
+    });
 });

@@ -22575,10 +22575,11 @@ export class OutlineEditor {
             this.getCurrentDrawingModel()?.paths?.[session.pathIndex]?.nodes?.[
                 nodeIndex
             ];
-        if (node)
-            withSuppressedModelRecording(() => {
-                node.smooth = smooth;
-            });
+        if (!node) return;
+        withSuppressedModelRecording(() => {
+            node.smooth = smooth;
+        });
+        this.notePendingCommandPathEdit('draw');
     }
     /**
      * Abort an active path drawing session at the last materialized node
@@ -22916,6 +22917,9 @@ export class OutlineEditor {
                 'adjusting pen curve handle'
             );
         }
+        // A mere click on the end of a path starts no session to end later.
+        if (this.pathDrawingState.kind === 'idle')
+            this.finalizePendingCommandPathEdit();
         this.glyphCanvas.render();
     }
     getCommandPathPreviewContourIndex(): number | null {
