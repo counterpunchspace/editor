@@ -81,3 +81,63 @@ test('every load and write of the copy goes through one function', () => {
             methodsWith(editor, /this\.writeFromCanvas\(/).includes(name)
         ]).toEqual([name, true]);
 });
+
+test('a command never writes the canvas copy back', () => {
+    // Every function that puts the copy into the model.
+    const writers = [
+        'commitCanvasCopyEdit',
+        'syncWorkingDrawingDataToModel',
+        'saveDrawingData',
+        'syncEditorDrawingIntoModelForRecomposition',
+        'applyMetricsKeysToCurrentEditedDrawing',
+        'rebuildAutomaticCompositesForCurrentEditedGlyph'
+    ];
+    const callers = (...names) => {
+        const call = new RegExp(`\\.(?:${names.join('|')})\\(`);
+        return methodsWith(editor, call);
+    };
+    // Drags, arrow keys, the smooth toggle, sidebearings and pen settings
+    // change the copy. A new name here has to be one of those.
+    expect(callers(...writers)).toEqual(
+        [
+            ...writers.filter((name) => name !== writers[1]),
+            '_finalizeMidDragNodeConstraintMove',
+            '_handleDrag',
+            'applySidebearingDelta',
+            'commitPenMutation',
+            'commitPendingKeyboardPreviewCommit',
+            'commitPendingKeyboardPreviewNow',
+            'finalizeSelectedGeometryMove',
+            'flushPendingDragMetricsUpdate',
+            'mergeRebuiltDrawingIntoDrag',
+            'moveSelectedAnchors',
+            'onMouseUp',
+            'prepareLiveVisibleAnchorDependentRefresh',
+            'refreshFinalSidebearingWorkerStateBeforeCommit',
+            'runKeyboardAnchorPreview',
+            'schedulePenDragLiveCompile',
+            'setSidebearingValue',
+            'syncKeyboardOutlineDrawingEdit',
+            'togglePointSmoothSelection',
+            'writeKeyboardPreviewCommit'
+        ].sort()
+    );
+    expect(canvas).not.toMatch(
+        /outlineEditor[?!]*\.(commitCanvasCopyEdit|saveDrawingData)\(/
+    );
+
+    // Commands commit through the first of these, which must not see the copy.
+    // The end of a drag uses it too, for a duplicate and a slide.
+    const readers = callers('getCurrentDrawingDataFromStack');
+    for (const shared of [
+        'commitStructuralOutlineChange',
+        '_syncCurrentGlyphToYDoc',
+        'resolveEditedDrawing'
+    ])
+        expect(readers).not.toContain(shared);
+    const commands = callers('commitStructuralOutlineChange');
+    expect(commands).toContain('deleteSelectedNodes');
+    expect(
+        callers(...writers).filter((name) => commands.includes(name))
+    ).toEqual(['onMouseUp']);
+});

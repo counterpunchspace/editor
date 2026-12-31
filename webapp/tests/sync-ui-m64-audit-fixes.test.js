@@ -503,7 +503,7 @@ describe('Cycle 64 Sync, Model & UI Audit Fixes', () => {
             ).toHaveLength(2);
         });
 
-        test('_syncCurrentGlyphToYDoc throws ReadOnlyFontError before mutating directModelDrawing in memory', () => {
+        test('commitCanvasCopyEdit throws ReadOnlyFontError before mutating directModelDrawing in memory', () => {
             const raw = makeTwoMasterFontData();
             const font = new Font(raw);
             const engine = new PatchSyncEngine();
@@ -519,7 +519,7 @@ describe('Cycle 64 Sync, Model & UI Audit Fixes', () => {
             editor.drawingData.width = 999;
 
             expect(() => {
-                editor._syncCurrentGlyphToYDoc(
+                editor.commitCanvasCopyEdit(
                     'Drag point',
                     undefined,
                     undefined,

@@ -302,6 +302,8 @@ import {
     promoteNodeToSmoothWhenEligible,
     splitOpenPathNodeArray,
     connectOpenPathNodeArrays,
+    joinOpenPathData,
+    mergeOpenPathEnds,
     deleteNodeFromNodeArray,
     getAdjacentPathDescriptors,
     isCurveSegmentDescriptor,
@@ -1141,6 +1143,27 @@ function setSelectableObjectSelected(
         : currentSelection.filter((item) => !areSameModelObject(item, target));
 }
 
+/**
+ * An x coordinate, as the canvas and scripts see it, in the coordinates the
+ * drawing stores: those leave its `offset` out. Every write of one goes
+ * through here; `shownShapeData` is the way back.
+ */
+function toStoredX(drawing: Drawing | null, x: number): number {
+    const stored = x - (drawing?.offset ?? 0);
+    return stored === 0 ? 0 : stored;
+}
+/** A shape’s data in the coordinates the canvas shows. */
+export function shownShapeData(
+    shape: Shape | Path | Component
+): Babelfont.Shape {
+    const parent = shape.parent();
+    const drawing = parent instanceof Shape ? parent.parent() : parent;
+    const data = cloneForHistory(shape.toJSON()) as Babelfont.Shape;
+    return cloneShapesWithXOffset(
+        [data],
+        drawing instanceof Drawing ? drawing.offset : 0
+    )[0];
+}
 function getDrawingForSelectableObject(value: unknown): Drawing | null {
     if (value instanceof Anchor) {
         const parent = value.parent();
@@ -3333,14 +3356,9 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
     }
     private _setCoordinate(axis: 'x' | 'y', value: number): void {
         assertModelMutationAllowed();
-        const drawingForOffset = getDrawingForSelectableObject(this);
-        const drawingOffset =
-            axis === 'x' && drawingForOffset ? drawingForOffset.offset : 0;
         const storedValue =
-            axis === 'x' && drawingOffset !== 0
-                ? value - drawingOffset === 0
-                    ? 0
-                    : value - drawingOffset
+            axis === 'x'
+                ? toStoredX(getDrawingForSelectableObject(this), value)
                 : value;
         if (this.data[axis] === storedValue) return;
         const path = this.parent();
@@ -4151,6 +4169,19 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         }
         return null;
     }
+    private _drawing(): Drawing | null {
+        const parent = this.parent();
+        const drawing = parent instanceof Shape ? parent.parent() : parent;
+        return drawing instanceof Drawing ? drawing : null;
+    }
+    private _toStoredPoint<T extends { x: number; y: number }>(point: T): T {
+        return { ...point, x: toStoredX(this._drawing(), point.x) };
+    }
+    /** Puts a stored x on the grid where it is shown. */
+    private _roundStoredX(x: number): number {
+        const drawing = this._drawing();
+        return toStoredX(drawing, Math.round(x + (drawing?.offset ?? 0)));
+    }
     private getMutableNodeArray(): Babelfont.Node[] {
         if (!Array.isArray(this.data.nodes))
             throw new TypeError('Path nodes must be arrays.');
@@ -4464,7 +4495,15 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             this._commitNodes(
                 old,
                 drawing instanceof Drawing
-                    ? drawing._withOwnNodeIds(value, index)
+                    ? drawing._withOwnNodeIds(
+                          drawing.offset === 0
+                              ? value
+                              : value.map((node) => ({
+                                    ...node,
+                                    x: toStoredX(drawing, node.x)
+                                })),
+                          index
+                      )
                     : value
             );
         });
@@ -4787,7 +4826,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 drawing.removeShape(shapeIndex);
                 let insertAt = shapeIndex;
                 for (const c of expanded) {
-                    drawing.insertShapeAt(
+                    drawing._insertShownPathAt(
                         insertAt,
                         expandedContourToPathData(c)
                     );
@@ -4818,26 +4857,9 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         return this.withDrawingFingerprintChangeEvent(() => {
             const nodeArray = this.getMutableNodeArray();
             const oldNodes = nodeArray.map((node) => cloneNodeData(node));
-            const pathParent = this.parent();
-            const drawingForOffset =
-                pathParent instanceof Drawing
-                    ? pathParent
-                    : pathParent instanceof Shape &&
-                        pathParent.parent() instanceof Drawing
-                      ? (pathParent.parent() as Drawing)
-                      : null;
-            const drawingOffset = drawingForOffset
-                ? drawingForOffset.offset
-                : 0;
-            const storedX =
-                drawingOffset !== 0
-                    ? x - drawingOffset === 0
-                        ? 0
-                        : x - drawingOffset
-                    : x;
             const nodeData: Babelfont.Node = {
                 id: generateStableId(),
-                x: storedX,
+                x: toStoredX(this._drawing(), x),
                 y,
                 nodetype
             };
@@ -4915,7 +4937,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             );
             if (roundCoordinates) {
                 for (const node of mutation.nodes) {
-                    node.x = Math.round(node.x);
+                    node.x = this._roundStoredX(node.x);
                     node.y = Math.round(node.y);
                 }
             }
@@ -4937,6 +4959,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             )
                 return null;
             if (this.closed) return null;
+            point = this._toStoredPoint(point);
             const nodeArray = this.getMutableNodeArray();
             const oldNodes = nodeArray.map((node) => cloneNodeData(node));
             const smoothPreviousCurveTip = Boolean(
@@ -4955,7 +4978,9 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 const dirY = anchor.y - lineEnd.y;
                 const dirLen = Math.hypot(dirX, dirY);
                 if (handleLen < 1e-4 || dirLen < 1e-4) return;
-                handle.x = Math.round(anchor.x + (dirX / dirLen) * handleLen);
+                handle.x = this._roundStoredX(
+                    anchor.x + (dirX / dirLen) * handleLen
+                );
                 handle.y = Math.round(anchor.y + (dirY / dirLen) * handleLen);
             };
             const isCollinearWithinSmoothAngle = (
@@ -5068,6 +5093,9 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             if (this.closed) return null;
             const nodeArray = this.getMutableNodeArray();
             if (!nodeArray.length) return null;
+            handle1 = this._toStoredPoint(handle1);
+            handle2 = this._toStoredPoint(handle2);
+            point = this._toStoredPoint(point);
             const oldNodes = nodeArray.map((node) => cloneNodeData(node));
             const smoothPreviousTip = Boolean(options?.smoothPreviousTip);
             const alignOppositeHandle = (
@@ -5083,7 +5111,9 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 const dirY = anchor.y - newHandle.y;
                 const dirLen = Math.hypot(dirX, dirY);
                 if (oldLen < 1e-4 || dirLen < 1e-4) return;
-                oldHandle.x = Math.round(anchor.x + (dirX / dirLen) * oldLen);
+                oldHandle.x = this._roundStoredX(
+                    anchor.x + (dirX / dirLen) * oldLen
+                );
                 oldHandle.y = Math.round(anchor.y + (dirY / dirLen) * oldLen);
             };
             let nextNodes: Babelfont.Node[];
@@ -5127,6 +5157,10 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 incomingHandleIndex = 1;
             } else {
                 const cloned = nodeArray.map((node) => cloneNodeData(node));
+                // The pen shows a lone start node smooth while its handle is
+                // pulled out; the start of an open path isn’t.
+                if (cloned.length === 1 && cloned[0].smooth)
+                    cloned[0].smooth = false;
                 if (smoothPreviousTip && cloned.length > 1) {
                     const prevTip = cloned[cloned.length - 1];
                     const prevNeighbor = cloned[cloned.length - 2];
@@ -5218,7 +5252,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 const dy = anchor.y - oppositePoint.y;
                 const dLen = Math.hypot(dx, dy);
                 if (hLen < 1e-4 || dLen < 1e-4) return;
-                handle.x = Math.round(anchor.x + (dx / dLen) * hLen);
+                handle.x = this._roundStoredX(anchor.x + (dx / dLen) * hLen);
                 handle.y = Math.round(anchor.y + (dy / dLen) * hLen);
             };
             if (
@@ -5256,12 +5290,10 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
      */
     _closeOpenPathByMerge(): boolean {
         return this._mutateClosedPathState(false, 2, true, (nodeArray) => {
-            const nextNodes = nodeArray
-                .slice(0, -1)
-                .map((node) => cloneNodeData(node));
-            // The first node takes over the last one’s curve.
-            nextNodes[0].nodetype = nodeArray[nodeArray.length - 1].nodetype;
-            const normalizedNodes = normalizePathNodeArray(nextNodes, true);
+            const normalizedNodes = normalizePathNodeArray(
+                mergeOpenPathEnds(nodeArray),
+                true
+            );
             if (!normalizedNodes.length) return null;
             if (normalizedNodes[0].nodetype === 'Move') {
                 normalizedNodes[0] = cloneNodeData(normalizedNodes[0], {
@@ -5316,6 +5348,9 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             const splitNodes = splitOpenPathNodeArray(nodeArray, nodeIndex);
             if (!splitNodes) return null;
             const oldNodes = nodeArray.map((node) => cloneNodeData(node));
+            // Both parts are drawn the way the path was.
+            const { format_specific } = cloneJsonValue(this.toJSON());
+            const penData = readPathPenData(format_specific);
             this._commitNodes(oldNodes, splitNodes.firstNodes);
             if (splitNodes.secondNodes.length > 0) {
                 splitNodes.secondNodes[0] = cloneNodeData(
@@ -5324,10 +5359,23 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 );
             }
             for (const node of splitNodes.secondNodes) ensureNodeId(node);
+            const data = penData
+                ? writePathPenDataToFormatSpecific(
+                      format_specific,
+                      syncPenPointsForNodeMutation(
+                          penData,
+                          oldNodes,
+                          false,
+                          splitNodes.secondNodes,
+                          false
+                      )
+                  )
+                : format_specific;
             return {
                 id: generateStableId(),
                 nodes: splitNodes.secondNodes,
-                closed: false
+                closed: false,
+                ...(data && { format_specific: data })
             };
         });
     }
@@ -5443,11 +5491,12 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         nodeIndex: number,
         targetPoint: { x: number; y: number }
     ): { insertedNodeIndex: number; changed: boolean; t: number } | null {
+        const storedPoint = this._toStoredPoint(targetPoint);
         return this._applySmoothPointSlideMutation((nodeArray) =>
             buildSmoothPointSlideMutation(
                 nodeArray,
                 nodeIndex,
-                targetPoint,
+                storedPoint,
                 this.closed
             )
         );
@@ -6237,19 +6286,14 @@ export class Component extends SelectableArrayElementBase<
             }
         }
         if (!pathShapes) {
-            const drawingOffset = drawing.offset;
             pathShapes = this.getTransformedPaths()
                 .filter(
                     (path) => Array.isArray(path.nodes) && path.nodes.length > 0
                 )
                 .map((path) => {
                     const stored = flattenedPathToStoredShape(path);
-                    if (drawingOffset !== 0) {
-                        for (const node of stored.nodes) {
-                            const next = node.x - drawingOffset;
-                            node.x = next === 0 ? 0 : next;
-                        }
-                    }
+                    for (const node of stored.nodes)
+                        node.x = toStoredX(drawing, node.x);
                     return stored;
                 });
         }
@@ -6322,13 +6366,7 @@ export class Anchor extends SelectableArrayElementBase<AnchorData, Drawing> {
     private _setCoord(axis: 'x' | 'y', value: number): void {
         assertModelMutationAllowed();
         const drawing = getDrawingForSelectableObject(this);
-        const drawingOffset = axis === 'x' && drawing ? drawing.offset : 0;
-        const storedValue =
-            axis === 'x' && drawingOffset !== 0
-                ? value - drawingOffset === 0
-                    ? 0
-                    : value - drawingOffset
-                : value;
+        const storedValue = axis === 'x' ? toStoredX(drawing, value) : value;
         if (
             drawing &&
             !isGlobalModelRecordingSuppressed() &&
@@ -8897,7 +8935,7 @@ export class Drawing extends ArrayElementBase {
                     this.removeShape(index);
                     let insertAt = index;
                     for (const c of contours || []) {
-                        this.insertShapeAt(
+                        this._insertShownPathAt(
                             insertAt++,
                             expandedContourToPathData(c)
                         );
@@ -8929,18 +8967,15 @@ export class Drawing extends ArrayElementBase {
             null,
             () => {
                 const normalizedTransform = this.normalizeTransform(transform);
-                const drawingOffset = this.offset;
                 const storedTransform: Babelfont.DecomposedAffine =
-                    drawingOffset !== 0
+                    this.offset !== 0
                         ? {
                               ...normalizedTransform,
                               translation: [
-                                  (normalizedTransform.translation?.[0] ?? 0) -
-                                      drawingOffset ===
-                                  0
-                                      ? 0
-                                      : (normalizedTransform.translation?.[0] ??
-                                            0) - drawingOffset,
+                                  toStoredX(
+                                      this,
+                                      normalizedTransform.translation?.[0] ?? 0
+                                  ),
                                   normalizedTransform.translation?.[1] ?? 0
                               ]
                           }
@@ -9114,6 +9149,16 @@ export class Drawing extends ArrayElementBase {
         return this.withFingerprintChangeEvent(() => {
             assertModelMutationAllowed();
             return this._insertShapeRecordAt(index, shape);
+        });
+    }
+    /** @internal Like `insertShapeAt`, for a path in the canvas’s coordinates. */
+    _insertShownPathAt(index: number, path: Babelfont.Path): Shape {
+        return this.insertShapeAt(index, {
+            ...path,
+            nodes: path.nodes.map((node) => ({
+                ...node,
+                x: toStoredX(this, node.x)
+            }))
         });
     }
     /**
@@ -9418,11 +9463,20 @@ export class Drawing extends ArrayElementBase {
                 sourceShapeIndex,
                 targetShapeIndex
             );
+            const data = joinOpenPathData(
+                { ...sourcePathData, edge: sourceEdge },
+                { ...targetPathData, edge: targetEdge },
+                connectedNodes.nodes,
+                connectedNodes.boundaryNodeIndex
+            );
             const connectedShape: Babelfont.Shape = {
+                ...targetPathData,
+                ...sourcePathData,
                 id: sourcePathData.id || generateStableId(),
                 nodes: connectedNodes.nodes,
                 closed: false
             };
+            if (data) connectedShape.format_specific = data;
             if (!this.data.shapes) return null;
             const previousShapes = cloneJsonValue(
                 this.data.shapes
@@ -9526,16 +9580,9 @@ export class Drawing extends ArrayElementBase {
             throw new Error('Background drawings cannot contain anchors');
         const hadAnchors = Array.isArray(this.data.anchors);
         if (!this.data.anchors) this.data.anchors = [];
-        const drawingOffset = this.offset;
-        const storedX =
-            drawingOffset !== 0
-                ? x - drawingOffset === 0
-                    ? 0
-                    : x - drawingOffset
-                : x;
         const anchorData: Babelfont.Anchor = {
             id: generateStableId(),
-            x: storedX,
+            x: toStoredX(this, x),
             y
         };
         if (name) anchorData.name = name;

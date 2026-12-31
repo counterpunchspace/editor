@@ -6,6 +6,7 @@
 
 import { Bezier } from 'bezier-js';
 import type { Babelfont } from '../babelfont';
+import { cloneJsonValue } from '../model-helpers';
 import {
     clampUnitInterval,
     isCurveNode,
@@ -323,12 +324,14 @@ export function getContourTipIndex(
 
 export function cloneBabelfontNode(node: Babelfont.Node): Babelfont.Node {
     return {
+        ...(node.id ? { id: node.id } : {}),
         x: node.x,
         y: node.y,
         nodetype: node.nodetype,
         smooth: Boolean(node.smooth),
         ...(node.format_specific
-            ? { format_specific: { ...node.format_specific } }
+            ? // Read by position from the live document, so copy all of it.
+              { format_specific: cloneJsonValue(node.format_specific) }
             : {})
     };
 }

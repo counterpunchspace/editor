@@ -1,5 +1,18 @@
 import type { Babelfont } from './babelfont';
-import { expandPenPathContours } from './pen-engine';
+import {
+    expandPenPathContours,
+    generatePenId,
+    GLYPHS_ATTR_KEY,
+    GLYPHS_USER_DATA_KEY,
+    pathHasPenFlag,
+    PEN_DATA_KEY,
+    PEN_POINTS_KEY,
+    readPathPenData,
+    syncPenPointsForNodeMutation,
+    writePathPenDataToFormatSpecific,
+    type PathPenData,
+    type PenPointData
+} from './pen-engine';
 import { Bezier } from 'bezier-js';
 import {
     getRustDocBackend,
@@ -1066,6 +1079,167 @@ export function cloneNodeData<T extends Babelfont.Node>(
     return merged;
 }
 
+type FormatSpecific = Record<string, unknown>;
+const isDict = (value: unknown): value is FormatSpecific =>
+    !!value && typeof value === 'object' && !Array.isArray(value);
+/** How a path is drawn: these keys only make sense together. */
+const DRAWN_KEYS = [
+    'strokeWidth',
+    'strokeHeight',
+    'strokePos',
+    'lineCapStart',
+    'lineCapEnd',
+    'lineJoin',
+    PEN_DATA_KEY
+];
+
+/**
+ * When two objects become one, the data of the first wins, and what only the
+ * second has is added. Glyphs keeps the data of many apps in two dicts, so
+ * those are joined by key as well.
+ */
+function joinFormatSpecific(first: unknown, second: unknown): FormatSpecific {
+    const [kept, added] = [first, second].map(
+        (data) => cloneNonEmptyFormatSpecific(data) ?? {}
+    );
+    const joined = { ...added, ...kept };
+    for (const key of [GLYPHS_ATTR_KEY, GLYPHS_USER_DATA_KEY])
+        if (isDict(kept[key]) && isDict(added[key]))
+            joined[key] = { ...added[key], ...kept[key] };
+    return joined;
+}
+
+/**
+ * The node that stays when an endpoint is put on another one: it keeps its
+ * own data. Its pen points belong to the segment that ends in it, so they
+ * come from the endpoint that ended it.
+ */
+function joinEndpoints<T extends Babelfont.Node>(
+    stays: T,
+    goes: T,
+    segmentEnd: T
+): T {
+    const data = joinFormatSpecific(
+        stays.format_specific,
+        goes.format_specific
+    );
+    const penPoints = (
+        segmentEnd.format_specific?.[GLYPHS_USER_DATA_KEY] as
+            FormatSpecific | undefined
+    )?.[PEN_POINTS_KEY];
+    if (penPoints)
+        data[GLYPHS_USER_DATA_KEY] = {
+            ...(data[GLYPHS_USER_DATA_KEY] as FormatSpecific),
+            [PEN_POINTS_KEY]: penPoints
+        };
+    return cloneNodeData(
+        stays,
+        (Object.keys(data).length
+            ? { format_specific: data }
+            : {}) as Partial<T>
+    );
+}
+
+export type OpenPathPart = {
+    nodes: Babelfont.Node[];
+    edge: 'start' | 'end';
+    format_specific?: unknown;
+};
+
+/**
+ * The data of the path two open paths become. The first path’s data wins; its
+ * stroke or pen counts as one setting, so the second path’s is only taken
+ * when the first has neither. Two pen paths both keep their pen points.
+ */
+export function joinOpenPathData(
+    first: OpenPathPart,
+    second: OpenPathPart,
+    joinedNodes: Babelfont.Node[],
+    boundaryNodeIndex: number
+): FormatSpecific | undefined {
+    const drawn = (data: FormatSpecific): boolean =>
+        pathHasPenFlag(data) ||
+        [data, data[GLYPHS_ATTR_KEY]].some(
+            (dict) => isDict(dict) && Number(dict.strokeWidth) > 0
+        );
+    const [ours, theirs] = [first, second].map(
+        ({ format_specific }) =>
+            cloneNonEmptyFormatSpecific(format_specific) ?? {}
+    );
+    const undrawn = drawn(ours) ? theirs : drawn(theirs) ? ours : null;
+    const pens = [ours, theirs].map((data) => readPathPenData(data));
+    for (const dict of [undrawn, undrawn?.[GLYPHS_ATTR_KEY]])
+        if (isDict(dict)) for (const key of DRAWN_KEYS) delete dict[key];
+    const joined = joinFormatSpecific(ours, theirs);
+    const pen = readPathPenData(joined);
+    if (!pen) return Object.keys(joined).length ? joined : undefined;
+
+    const spread = (
+        data: PathPenData | null,
+        { nodes }: OpenPathPart,
+        isReversed: boolean
+    ): PathPenData | null =>
+        data &&
+        syncPenPointsForNodeMutation(
+            isReversed
+                ? { ...data, penPoints: data.penPoints.map(turnPenPoint) }
+                : data,
+            nodes,
+            false,
+            joinedNodes,
+            false
+        );
+    // The first path’s endpoint became the second’s.
+    const end = first.edge === 'start' ? 0 : first.nodes.length - 1;
+    const { id } = joinedNodes[boundaryNodeIndex];
+    const nodes = first.nodes.map((node, index) =>
+        index === end ? { ...node, id } : node
+    );
+    const ownPoints = spread(
+        pens[0],
+        { ...first, nodes },
+        first.edge === 'start'
+    );
+    const theirPoints = spread(pens[1], second, second.edge === 'end');
+    // One pen point for each on-curve node, in order.
+    const ownCount = joinedNodes
+        .slice(0, boundaryNodeIndex + 1)
+        .filter((node) => !isOffCurveNodeType(node.nodetype)).length;
+    const penPoints =
+        ownPoints && theirPoints
+            ? [
+                  ...ownPoints.penPoints.slice(0, ownCount),
+                  ...theirPoints.penPoints.slice(ownCount)
+              ]
+            : (ownPoints ?? theirPoints)!.penPoints;
+    const ids = new Set<string>();
+    return writePathPenDataToFormatSpecific(joined, {
+        ...(ownPoints ?? theirPoints)!,
+        defaultWidth: pen.defaultWidth,
+        penPoints: penPoints.map((point) => {
+            // Two paths may use the same id, a copied one for example.
+            const id = ids.has(point.id) ? generatePenId('pp') : point.id;
+            ids.add(id);
+            return { ...point, id };
+        })
+    });
+}
+
+/** A pen point of a path that runs the other way: its sides change places. */
+const turnPenPoint = (point: PenPointData): PenPointData => {
+    const { tensionIn, tensionOut, leftWidthIn, rightWidthIn, ...rest } = point;
+    return {
+        ...rest,
+        leftWidth: rightWidthIn ?? point.rightWidth,
+        rightWidth: leftWidthIn ?? point.leftWidth,
+        ...(leftWidthIn === undefined && rightWidthIn === undefined
+            ? {}
+            : { leftWidthIn: point.rightWidth, rightWidthIn: point.leftWidth }),
+        ...(tensionOut === undefined ? {} : { tensionIn: tensionOut }),
+        ...(tensionIn === undefined ? {} : { tensionOut: tensionIn })
+    };
+};
+
 function midpoint(left: SegmentPoint, right: SegmentPoint): SegmentPoint {
     return {
         x: (left.x + right.x) / 2,
@@ -1302,18 +1476,24 @@ function replaceSegmentRunInNodeArray(
             clonedNodes.length -
             descriptor.runStartNodeIndex +
             descriptor.runEndNodeIndex;
+        // With one on-curve point the segment starts where it ends, and the
+        // replacement brings that point along.
+        const start =
+            descriptor.runStartNodeIndex === descriptor.runEndNodeIndex
+                ? []
+                : [rotatedNodes[0]];
         const nextNodes = [
-            rotatedNodes[0],
+            ...start,
             ...replacementNodes,
             ...rotatedNodes.slice(rotatedRunEndIndex + 1)
         ];
-        const restoredStartIndex = replacementNodes.length;
+        const restoredStartIndex = start.length + replacementNodes.length - 1;
         const restoredNodes = [
             ...nextNodes.slice(restoredStartIndex),
             ...nextNodes.slice(0, restoredStartIndex)
         ];
         const insertedNodeIndex =
-            (((1 + insertedNodeOffset - restoredStartIndex) %
+            (((start.length + insertedNodeOffset - restoredStartIndex) %
                 restoredNodes.length) +
                 restoredNodes.length) %
             restoredNodes.length;
@@ -2382,6 +2562,18 @@ export function splitOpenPathNodeArray<T extends Babelfont.Node>(
     };
 }
 
+/** An open path whose last node goes onto its first one. */
+export function mergeOpenPathEnds<T extends Babelfont.Node>(nodes: T[]): T[] {
+    const last = nodes[nodes.length - 1];
+    return [
+        // The first node takes over the last one’s curve.
+        cloneNodeData(joinEndpoints(nodes[0], last, last), {
+            nodetype: last.nodetype
+        } as Partial<T>),
+        ...nodes.slice(1, -1).map((node) => cloneNodeData(node))
+    ];
+}
+
 export function connectOpenPathNodeArrays<T extends Babelfont.Node>(
     sourceNodes: T[],
     sourceEdge: 'start' | 'end',
@@ -2409,13 +2601,14 @@ export function connectOpenPathNodeArrays<T extends Babelfont.Node>(
     const boundaryNodeIndex = orientedSourceNodes.length - 1;
     const mergedNodes = [
         ...orientedSourceNodes.slice(0, -1),
-        cloneNodeData(sourceEndpoint, {
-            // It stands where the target’s endpoint stands, so it is that one.
-            ...(targetEndpoint.id ? { id: targetEndpoint.id } : {}),
-            x: targetEndpoint.x,
-            y: targetEndpoint.y,
-            smooth: false
-        } as Partial<T>) as T,
+        // It stands where the target’s endpoint stands, so it is that one.
+        cloneNodeData(
+            joinEndpoints(targetEndpoint, sourceEndpoint, sourceEndpoint),
+            {
+                nodetype: sourceEndpoint.nodetype,
+                smooth: false
+            } as Partial<T>
+        ) as T,
         ...orientedTargetNodes.slice(1).map((node) => cloneNodeData(node) as T)
     ];
     const normalizedNodes = normalizePathNodeArray(mergedNodes, false);
@@ -2708,13 +2901,19 @@ export function buildSmoothPointSlideMutationAtT(
     const count = mutation.nodes.length;
     if (count === nodes.length) {
         mutation.nodes = mutation.nodes.map((node, index) => {
-            const { id } =
+            const same =
                 nodes[
                     (nodeIndex + index - mutation.insertedNodeIndex + count) %
                         count
                 ];
-            return id ? { ...node, id } : node;
+            return cloneNodeData(same, node);
         });
+    } else {
+        const index = mutation.insertedNodeIndex;
+        mutation.nodes[index] = cloneNodeData(
+            nodes[nodeIndex],
+            mutation.nodes[index]
+        );
     }
     return {
         ...mutation,

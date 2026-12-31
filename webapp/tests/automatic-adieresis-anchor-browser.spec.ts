@@ -825,7 +825,7 @@ async function commitTopAnchorMoveThroughEditor(
                 ? closure.allTargets
                 : sourceTargets;
 
-        outlineEditor._syncCurrentGlyphToYDoc(
+        outlineEditor.commitCanvasCopyEdit(
             'Drag anchor',
             undefined,
             undefined,

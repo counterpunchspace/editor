@@ -5296,7 +5296,7 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
         }
     });
 
-    test('PM-396: _syncCurrentGlyphToYDoc() reconciles remote width/shapes/anchors before syncFromEditorDrawingData on drawing-guide drag', () => {
+    test('PM-396: commitCanvasCopyEdit() reconciles remote width/shapes/anchors before syncFromEditorDrawingData on drawing-guide drag', () => {
         const prevBridge = window.patchSyncEngine;
         window.patchSyncEngine = {
             assertLocalWriteAllowed: jest.fn(),
@@ -5370,7 +5370,7 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
                 () => cachedDrawing
             );
 
-            editor._syncCurrentGlyphToYDoc('Move guide');
+            editor.commitCanvasCopyEdit('Move guide');
 
             expect(
                 drawingModel.syncFromEditorDrawingData

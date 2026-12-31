@@ -484,7 +484,7 @@ describe('arrow-key edit across a glyph model rebuild', () => {
         const engine = setUp({ withRebuildHook: true });
         const eventsBefore = getCollabIntegrityEvents().length;
         const syncSpy = jest
-            .spyOn(canvas.outlineEditor, '_syncCurrentGlyphToYDoc')
+            .spyOn(canvas.outlineEditor, 'commitCanvasCopyEdit')
             .mockImplementation(() => {});
 
         await canvas.outlineEditor.onKeyDown(arrowRight());

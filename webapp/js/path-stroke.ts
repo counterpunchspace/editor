@@ -4,6 +4,7 @@ import {
     GLYPHS_ATTR_KEY,
     glyphsAttrFromFormatSpecific
 } from './punch-fill-contours';
+import { GLYPHS_USER_DATA_KEY, PEN_POINTS_KEY } from './pen-engine';
 import { getRustDocBackend } from './rust-doc-store';
 import { lruGet, lruSet } from './type-guards';
 
@@ -112,8 +113,7 @@ export type PathStrokePatch = {
     lineJoin?: GlyphsJoinCode | null;
 };
 
-export const GLYPHS_USER_DATA_KEY = 'com.schriftgestalt.Glyphs.userData';
-export const PEN_POINTS_KEY = 'penPoints';
+export { GLYPHS_USER_DATA_KEY, PEN_POINTS_KEY };
 
 export type PenPointSpec = {
     t: number;
