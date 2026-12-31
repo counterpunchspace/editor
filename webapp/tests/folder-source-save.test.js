@@ -819,65 +819,6 @@ describe('following external changes to single-file sources', () => {
     });
 });
 
-describe('another app writing right after our own save', () => {
-    const {
-        markManagedFileInternalWrite
-    } = require('../js/managed-file-events');
-    let originalOpenedFonts;
-    let originalCurrentFontId;
-
-    beforeEach(() => {
-        require('../js/font-files');
-        originalOpenedFonts = fontManager.openedFonts;
-        originalCurrentFontId = fontManager.currentFontId;
-        fontManager.openedFonts = new Map();
-        fontManager.currentFontId = null;
-        window.fontManager = fontManager;
-        jest.useFakeTimers();
-    });
-
-    afterEach(() => {
-        jest.useRealTimers();
-        fontManager.openedFonts = originalOpenedFonts;
-        fontManager.currentFontId = originalCurrentFontId;
-    });
-
-    test('its change is noticed, the save’s own is not', async () => {
-        const text = JSON.stringify({ upm: 1000, masters: [], glyphs: [] });
-        const file = '/fonts/Shared.babelfont';
-        const files = new Map([[file, new TextEncoder().encode(text)]]);
-        const { plugin } = memoryDisk(files);
-        fontManager.openedFonts.set('shared', {
-            path: file,
-            sourcePlugin: plugin,
-            sourceFileHash: hashBytes(files.get(file)),
-            savesSettled: async () => {},
-            documentState: { isUnsaved: false }
-        });
-        fontManager.currentFontId = 'shared';
-        const reloadSpy = jest
-            .spyOn(fontManager, 'reloadCurrentFontFromSource')
-            .mockResolvedValue(true);
-        const observed = async () => {
-            markManagedFileInternalWrite('disk', file);
-            window.dispatchEvent(
-                new CustomEvent('diskFilesChanged', {
-                    detail: { records: [{ path: file }] }
-                })
-            );
-            await jest.advanceTimersByTimeAsync(500);
-        };
-
-        await observed();
-        expect(reloadSpy).not.toHaveBeenCalled();
-
-        files.set(file, new TextEncoder().encode(`${text}\n`));
-        await observed();
-        expect(reloadSpy).toHaveBeenCalledTimes(1);
-        reloadSpy.mockRestore();
-    });
-});
-
 describe('Glyphs 4 packages', () => {
     let originalOpenedFonts;
     let originalCurrentFontId;

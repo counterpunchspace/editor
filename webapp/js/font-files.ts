@@ -1547,16 +1547,8 @@ window.addEventListener('diskFilesChanged', (event: Event) => {
         records: detail.records || []
     });
 
-    // The mark of a save covers seconds in which another app may write the same
-    // file. A font that remembers what its source held is compared by content
-    // instead, which also recognizes its own saves.
-    const ownWrites = consumeManagedFileInternalWritePaths(
-        'disk',
-        changedPaths
-    );
-    const font = window.fontManager?.currentFont;
     const internallyWrittenPaths = new Set(
-        font?.folderSource || font?.sourceFileHash ? [] : ownWrites
+        consumeManagedFileInternalWritePaths('disk', changedPaths)
     );
     const reloadablePaths = changedPaths.filter(
         (path) => !internallyWrittenPaths.has(path)
