@@ -105,7 +105,8 @@ import {
     workerBatchHasEdits,
     runStationReinterpolateWorkerBatch,
     StationEditRefusedError,
-    type ShapeZOrderCommand
+    type ShapeZOrderCommand,
+    type PenPoint
 } from '../babelfont-model';
 import {
     installReadOnlyRefusalNotices,
@@ -3058,6 +3059,15 @@ export class OutlineEditor {
         }
         if (this.selectedPenPoint)
             this.selectedPenPoint = map.node(this.selectedPenPoint);
+        const penPointDrag = this.draggingPenPoint;
+        if (penPointDrag) {
+            // The copy was loaded again, without the preview.
+            penPointDrag.shownT = null;
+            const at = map.node(penPointDrag);
+            // Its node is gone: nothing left to show or write.
+            penPointDrag.contourIndex = at?.contourIndex ?? -1;
+            if (at) penPointDrag.nodeIndex = at.nodeIndex;
+        }
         if (this.selectedPenPointIds.size > 0)
             this.selectedPenPointIds = new Set(
                 keepMapped([...this.selectedPenPointIds], (key) => {
@@ -4659,6 +4669,10 @@ export class OutlineEditor {
         contourIndex: number;
         nodeIndex: number;
         penPointIndex: number | null;
+        /** How many pen points the node had when the drag began. */
+        penPointCount: number;
+        /** The `t` the preview put it at, if the canvas copy has a preview. */
+        shownT: number | null;
         side: 'left' | 'right' | 'center';
         origT: number;
         t: number;
@@ -4775,6 +4789,8 @@ export class OutlineEditor {
             contourIndex: hit.contourIndex,
             nodeIndex: hit.nodeIndex,
             penPointIndex: hit.penPointIndex,
+            penPointCount: existingPps.length,
+            shownT: null,
             side: hit.side,
             origT: hit.t,
             t: hit.t,
@@ -4863,6 +4879,22 @@ export class OutlineEditor {
         const snapped = bestT < 0.015 ? 0 : bestT > 0.985 ? 1 : bestT;
         return Math.round(Math.max(0, Math.min(1, snapped)) * 1000) / 1000;
     }
+    /**
+     * Where the dragged pen point is in its node’s stored list, or -1. It has
+     * no id: when a collaborator moved it, it still has its place.
+     */
+    private findDraggedPenPoint(
+        drag: NonNullable<OutlineEditor['draggingPenPoint']>,
+        places: number[],
+        t: number
+    ): number {
+        const index = places.findIndex((place) => Math.abs(place - t) < 1e-4);
+        return index < 0 &&
+            drag.penPointIndex !== null &&
+            places.length === drag.penPointCount
+            ? drag.penPointIndex
+            : index;
+    }
     private handlePenPointDrag(e: MouseEvent): void {
         const drag = this.draggingPenPoint;
         if (!drag) return;
@@ -4942,7 +4974,6 @@ export class OutlineEditor {
             }
         }
 
-        const prevT = drag.t;
         drag.t = nextT;
         drag.lastWidth = nextW;
         drag.lastPos = nextPos;
@@ -4957,8 +4988,16 @@ export class OutlineEditor {
         }
 
         // Live preview mutation directly on currentDrawingData
-        if (node) {
-            const existing = readNodePenPoints(node.format_specific);
+        const list: Array<Record<string, number>> = readNodePenPoints(
+            node?.format_specific
+        ).map((s) => ({ ...s }));
+        const place = this.findDraggedPenPoint(
+            drag,
+            list.map((s) => s.t ?? 0),
+            drag.shownT ?? drag.origT
+        );
+        // Without a place it is a new one, or a collaborator removed it.
+        if (node && (place >= 0 || drag.penPointIndex === null)) {
             const nextSpec: Record<string, number> = {
                 t: nextT,
                 width: nextW
@@ -4970,20 +5009,13 @@ export class OutlineEditor {
                 nextSpec.progIn = drag.origProgIn;
             if (Math.abs(drag.origProgOut - 1) > 1e-4)
                 nextSpec.progOut = drag.origProgOut;
-            const updated = existing.map((s) => ({ ...s })) as Array<
-                Record<string, number>
-            >;
-            const idx = updated.findIndex(
-                (s) => Math.abs((s.t ?? 0) - prevT) < 1e-4
-            );
-            if (idx >= 0) updated[idx] = nextSpec;
-            else updated.push(nextSpec);
-            updated.sort((a, b) => (a.t ?? 0) - (b.t ?? 0));
+            list[place >= 0 ? place : list.length] = nextSpec;
+            drag.shownT = nextT;
             const nextFs = { ...(node.format_specific || {}) };
             const nextUd = {
                 ...((nextFs[GLYPHS_USER_DATA_KEY] as Record<string, unknown>) ||
                     {}),
-                [PEN_POINTS_KEY]: updated
+                [PEN_POINTS_KEY]: list
             };
             nextFs[GLYPHS_USER_DATA_KEY] = nextUd;
             node.format_specific = nextFs;
@@ -5014,18 +5046,54 @@ export class OutlineEditor {
             }
             const { contourIndex, nodeIndex } = target;
             const drawings = [ctx.drawing, ...ctx.linkedDrawings];
-            this.runDrawingStructuralMutation(
+            const isWritten = this.runDrawingStructuralMutation(
                 edit,
                 'Edit pen point',
                 ctx.glyph,
                 drawings,
                 () => {
+                    // Only what the drag changed: a collaborator may have
+                    // changed the other values since it began.
+                    const changes = {
+                        ...(drag.t !== drag.origT ? { t: drag.t } : {}),
+                        ...(drag.lastWidth !== drag.origWidth
+                            ? { width: drag.lastWidth }
+                            : {}),
+                        ...(drag.lastAngle !== drag.origAngle
+                            ? { angle: drag.lastAngle }
+                            : {}),
+                        ...(drag.lastPos !== drag.origPos
+                            ? { position: drag.lastPos }
+                            : {})
+                    };
+                    if (Object.keys(changes).length === 0) return false;
+                    let didChange = false;
                     for (const drawing of drawings) {
                         const shape = drawing.shapes?.[contourIndex];
                         if (!shape?.isPath?.()) continue;
                         const node = shape.asPath().nodes?.[nodeIndex];
                         if (!node || node.nodetype === 'OffCurve') continue;
-                        const patch = {
+                        const penPoints: PenPoint[] = node.penPoints;
+                        const isDragged =
+                            drawing === ctx.drawing &&
+                            drag.penPointIndex !== null;
+                        const stored = [...penPoints].sort(
+                            (left, right) => left._index - right._index
+                        );
+                        const place = this.findDraggedPenPoint(
+                            isDragged ? drag : { ...drag, penPointIndex: null },
+                            stored.map((pp) => pp.t),
+                            drag.origT
+                        );
+                        const existing = stored[place];
+                        if (existing) {
+                            existing.set(changes);
+                            didChange = true;
+                            continue;
+                        }
+                        // A collaborator removed it.
+                        if (isDragged) continue;
+                        node.addPenPoint({
                             t: drag.t,
                             width: drag.lastWidth,
                             ...(drag.origHeight !== null
@@ -5035,14 +5103,10 @@ export class OutlineEditor {
                             position: drag.lastPos,
                             progIn: drag.origProgIn,
                             progOut: drag.origProgOut
-                        };
-                        const existing = node.penPoints.find(
-                            (pp: { t: number }) =>
-                                Math.abs(pp.t - drag.origT) < 1e-4
-                        );
-                        if (existing) existing.set(patch);
-                        else node.addPenPoint(patch);
+                        });
+                        didChange = true;
                     }
+                    if (!didChange) return false;
                     this.selectedPenPoint = {
                         contourIndex,
                         nodeIndex,
@@ -5052,6 +5116,10 @@ export class OutlineEditor {
                 },
                 { onWriteDisallowed: 'revert' }
             );
+            if (!isWritten) {
+                this.syncCurrentExactDrawingDataFromModel();
+                this.glyphCanvas.render();
+            }
         } finally {
             this.flushPendingRemoteRefreshAfterDrag();
         }
@@ -16147,7 +16215,9 @@ export class OutlineEditor {
         }
         if (this.draggingSomething) {
             if (this._dragFrozen) return;
-            this.captureDragBase();
+            // A pen point drag writes one point at its end, not the whole
+            // copy: a remote edit needs no merging with it.
+            if (!this.draggingPenPoint) this.captureDragBase();
         }
         if (this.isResizingSelection) {
             this.handleSelectionResizeDrag(e);

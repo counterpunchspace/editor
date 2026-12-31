@@ -1074,8 +1074,8 @@ def test_ct27_module_part_constants_and_stale_inflight_purge() -> None:
     assert posted[1]["seq"] == posted[0]["seq"] + 1
 
 
-def test_cw112_pen_points_preserve_t_1_prog_and_reindex_on_resort() -> None:
-    """CW-112: `_raw_pen_points` keeps t=1.0 and progIn/progOut; `PenPoint._update` updates `_index` on re-sort."""
+def test_cw112_pen_points_preserve_t_1_prog_and_keep_their_place() -> None:
+    """CW-112: `_raw_pen_points` keeps t=1.0 and progIn/progOut; a point keeps its place in the stored list when it moves."""
     from counterpunch.model import Node, PenPoint
 
     class FakeNode(Node):
@@ -1095,7 +1095,7 @@ def test_cw112_pen_points_preserve_t_1_prog_and_reindex_on_resort() -> None:
             }
 
         def _write_pen_points(self, specs: list[dict[str, Any]]) -> None:
-            self._specs = sorted((dict(s) for s in specs), key=lambda e: float(e.get("t", 0.0)))
+            self._specs = [dict(s) for s in specs]
 
     node = FakeNode()
     raw = node._raw_pen_points()
@@ -1107,22 +1107,22 @@ def test_cw112_pen_points_preserve_t_1_prog_and_reindex_on_resort() -> None:
     assert "progIn" not in raw[1]  # Default 1.0 omitted
     assert raw[1]["progOut"] == 3.0
 
-    # Mutating t so the first PenPoint moves past the second must update `_index` to follow it.
+    # A point that moves past another keeps its place in the stored list (CT-117).
     pp = PenPoint(node, 0)
     pp.t = 0.8
     assert pp._index == 0
     pp._update(t=1.0)
-    # Now both have t=1.0; moving the second (index 1) to t=0.1 puts it at index 0.
     pp2 = PenPoint(node, 1)
     pp2.t = 0.1
-    assert pp2._index == 0
+    assert pp2._index == 1
     assert pp2.t == 0.1
     assert pp2.width == 80.0
     assert pp2.progOut == 3.0
     # Subsequent edit on pp2 mutates the moved point, not the other one!
     pp2.width = 95.0
-    assert node._raw_pen_points()[0]["width"] == 95.0
-    assert node._raw_pen_points()[1]["width"] == 30.0
+    assert node._raw_pen_points()[1]["width"] == 95.0
+    assert node._raw_pen_points()[0]["width"] == 30.0
+    assert [p.t for p in node.penPoints] == [0.1, 1.0]
 
 
 def test_ct96_fetch_pack_raises_on_no_progress_deferred_loop() -> None:

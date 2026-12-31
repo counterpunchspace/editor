@@ -234,6 +234,12 @@ export function pathHasStrokeFlag(
     return readPathStrokeSettings(fs) !== null;
 }
 
+/**
+ * A node’s pen points in stored order. That is not their order along the
+ * segment: one that moves past another keeps its place in the list, since to
+ * give it a new one would replace it and lose what somebody else changes in
+ * it at the same time.
+ */
 export function readNodePenPoints(
     fs: Record<string, unknown> | null | undefined
 ): PenPointSpec[] {
@@ -264,7 +270,6 @@ export function readNodePenPoints(
             spec.progOut = Math.max(0, Math.min(4, rawProgOut));
         out.push(spec);
     }
-    out.sort((a, b) => a.t - b.t);
     return out;
 }
 

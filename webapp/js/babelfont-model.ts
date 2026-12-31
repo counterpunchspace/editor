@@ -191,6 +191,7 @@ import { applyGlyphRenameUiContext } from './rename-glyphs-ui-context';
 import { assertGlyphRenamePreflight } from './rename-glyphs-preflight';
 import { applyGlyphDeleteUiContext } from './delete-glyphs-ui-context';
 import { generateStableId, topologyEqualsForNodes } from './change-bridge-ydoc';
+import { penPointsMoved } from './pen-point-keys';
 import {
     stripDeletedGlyphTokensFromClassCode,
     commentOutFeatureLinesReferencingDeletedGlyphs,
@@ -2068,6 +2069,45 @@ function recordGranularNodesChange(
     );
 }
 
+/** Records only the values that differ, so undo leaves everything else. */
+function recordNodePenPointsChange(
+    node: Node,
+    before: Record<string, Unsafe> | undefined,
+    after: Record<string, Unsafe> | undefined
+): void {
+    const path = [...node.getPath(), 'format_specific'];
+    const [were, are] = [before, after].map(
+        (fs): Record<string, unknown>[] | undefined =>
+            fs?.[GLYPHS_USER_DATA_KEY]?.[PEN_POINTS_KEY]
+    );
+    if (!were || !are) {
+        recordPathChangeAndMarkDirty(
+            path,
+            before,
+            after && cloneForHistory(after),
+            node
+        );
+        return;
+    }
+    path.push(GLYPHS_USER_DATA_KEY, PEN_POINTS_KEY);
+    if (were.length !== are.length || penPointsMoved(were, are)) {
+        recordPathChangeAndMarkDirty(path, were, cloneForHistory(are), node);
+        return;
+    }
+    for (const [place, point] of are.entries())
+        for (const key of new Set([
+            ...Object.keys(were[place]),
+            ...Object.keys(point)
+        ]))
+            if (!isDeepEqual(were[place][key], point[key]))
+                recordPathChangeAndMarkDirty(
+                    [...path, place, key],
+                    were[place][key],
+                    point[key],
+                    node
+                );
+}
+
 function recordDrawingShapesGeometryChange(
     drawingPath: (string | number)[],
     oldShapes: unknown[],
@@ -3636,7 +3676,9 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
      */
     get penPoints(): PenPoint[] {
         const specs = readNodePenPoints(this.data.format_specific);
-        return specs.map((_, idx) => new PenPoint(this, idx));
+        return [...specs.keys()]
+            .sort((a, b) => specs[a].t - specs[b].t)
+            .map((idx) => new PenPoint(this, idx));
     }
     /**
      * The pen point anchored directly on this node (`t == 1.0` on its incoming segment),
@@ -3699,13 +3741,14 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
         const existingIdx = specs.findIndex((s) => Math.abs(s.t - t) < 1e-5);
         if (existingIdx >= 0) {
             specs[existingIdx] = spec;
-        } else {
-            specs.push(spec);
+            this._writePenPoints(specs);
+            return new PenPoint(this, existingIdx);
         }
-        specs.sort((a, b) => a.t - b.t);
+        const next = specs.findIndex((s) => s.t > t);
+        const idx = next < 0 ? specs.length : next;
+        specs.splice(idx, 0, spec);
         this._writePenPoints(specs);
-        const finalIdx = specs.findIndex((s) => Math.abs(s.t - t) < 1e-5);
-        return new PenPoint(this, Math.max(0, finalIdx));
+        return new PenPoint(this, idx);
     }
     /**
      * Remove a pen point from this node by index or `PenPoint` reference.
@@ -3714,7 +3757,7 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
         const idx =
             indexOrPenPoint instanceof PenPoint
                 ? indexOrPenPoint._index
-                : Number(indexOrPenPoint);
+                : (this.penPoints[Number(indexOrPenPoint)]?._index ?? -1);
         const specs = readNodePenPoints(this.data.format_specific);
         if (!Number.isInteger(idx) || idx < 0 || idx >= specs.length) return;
         specs.splice(idx, 1);
@@ -3743,34 +3786,26 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
             if (specs.length === 0) {
                 delete nextUd[PEN_POINTS_KEY];
             } else {
-                const sorted = specs
-                    .slice()
-                    .sort((a, b) => a.t - b.t)
-                    .map((s) => {
-                        const obj: Record<string, number> = {
-                            t: Math.round(s.t * 1e6) / 1e6
-                        };
-                        if (s.width !== undefined && s.width > 0)
-                            obj.width = s.width;
-                        if (s.height !== undefined && s.height > 0)
-                            obj.height = s.height;
-                        if (s.angle !== undefined && Math.abs(s.angle) > 1e-6)
-                            obj.angle = s.angle;
-                        if (s.strokePos !== undefined)
-                            obj.strokePos = s.strokePos;
-                        if (
-                            s.progIn !== undefined &&
-                            Math.abs(s.progIn - 1) > 1e-6
-                        )
-                            obj.progIn = s.progIn;
-                        if (
-                            s.progOut !== undefined &&
-                            Math.abs(s.progOut - 1) > 1e-6
-                        )
-                            obj.progOut = s.progOut;
-                        return obj;
-                    });
-                nextUd[PEN_POINTS_KEY] = sorted;
+                nextUd[PEN_POINTS_KEY] = specs.map((s) => {
+                    const obj: Record<string, number> = {
+                        t: Math.round(s.t * 1e6) / 1e6
+                    };
+                    if (s.width !== undefined && s.width > 0)
+                        obj.width = s.width;
+                    if (s.height !== undefined && s.height > 0)
+                        obj.height = s.height;
+                    if (s.angle !== undefined && Math.abs(s.angle) > 1e-6)
+                        obj.angle = s.angle;
+                    if (s.strokePos !== undefined) obj.strokePos = s.strokePos;
+                    if (s.progIn !== undefined && Math.abs(s.progIn - 1) > 1e-6)
+                        obj.progIn = s.progIn;
+                    if (
+                        s.progOut !== undefined &&
+                        Math.abs(s.progOut - 1) > 1e-6
+                    )
+                        obj.progOut = s.progOut;
+                    return obj;
+                });
             }
             if (Object.keys(nextUd).length === 0) {
                 delete nextFs[GLYPHS_USER_DATA_KEY];
@@ -3807,16 +3842,12 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
                         const oldFs = this.data.format_specific
                             ? cloneForHistory(this.data.format_specific)
                             : undefined;
-                        const oldNodes = path
-                            .toJSON()
-                            .nodes.map((node) => cloneNodeData(node));
                         applyMutation();
                         try {
-                            recordGranularNodesChange(
-                                path.getPath(),
-                                oldNodes,
-                                path.toJSON().nodes,
-                                this
+                            recordNodePenPointsChange(
+                                this,
+                                oldFs,
+                                this.data.format_specific
                             );
                         } catch (error) {
                             assertModelMutationAllowed();
