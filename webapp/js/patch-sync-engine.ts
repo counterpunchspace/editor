@@ -15327,7 +15327,14 @@ export class PatchSyncEngine {
     private _getReplayEligibility(
         historyItem: HistoryStackItem,
         historyAction: 'undo' | 'redo'
-    ): 'ok' | 'collaborator-edit' | 'own-overlap' | 'not-replayable' {
+    ):
+        | 'ok'
+        | 'awaited'
+        | 'collaborator-edit'
+        | 'own-overlap'
+        | 'not-replayable' {
+        // Replayed now, the item would be undone but for the part that waits.
+        if (this.awaitsHistoryItem(historyItem.id)) return 'awaited';
         const limits = historyItem.entries
             .filter(isReplayableHistoryEntry)
             .map(({ replayLimit }) => replayLimit);
@@ -15369,10 +15376,10 @@ export class PatchSyncEngine {
             historyItem,
             historyAction
         );
-        // Collaborator-edit-blocked items stay enabled (so do lost ones with
-        // nothing before them) so invoking undo/redo
-        // announces HistoryReplayProblem (author-only undo).
-        return eligibility === 'ok' || eligibility === 'collaborator-edit';
+        // Items that a collaborator’s edit or a part that waits blocks stay
+        // enabled (so do lost ones with nothing before them) so invoking
+        // undo/redo announces HistoryReplayProblem (author-only undo).
+        return ['ok', 'awaited', 'collaborator-edit'].includes(eligibility);
     }
     private _replayHistoryAction(
         historyAction: 'undo' | 'redo',
@@ -15459,6 +15466,18 @@ export class PatchSyncEngine {
             historyItem,
             historyAction
         );
+        if (eligibility === 'awaited') {
+            console.warn(
+                `Skipping ${historyAction}: a part of history item ${historyItem.id} waits for its document`
+            );
+            this._announceHistoryReplayProblem({
+                kind: 'blocked',
+                reason: 'document-not-loaded',
+                historyAction,
+                historyItemId: historyItem.id
+            });
+            return null;
+        }
         if (eligibility === 'collaborator-edit') {
             console.warn(
                 `Skipping ${historyAction}: a collaborator changed the same data after history item ${historyItem.id}`

@@ -55,10 +55,10 @@ function replay(win, action = 'undo') {
     return win.engine[action]('A', 'M1');
 }
 
-function expectRefused(win, action = 'undo') {
+function expectRefused(win, action = 'undo', problem = BLOCKED) {
     const before = document(win);
     expect(replay(win, action)).toBeNull();
-    expect(win.problems).toEqual([BLOCKED]);
+    expect(win.problems).toEqual([problem]);
     expect(document(win)).toEqual(before);
 }
 
@@ -1898,6 +1898,37 @@ describe('a glyph that came back', () => {
         }
     );
 
+    test('main undoes its deletion that a linked window’s edit lost to', () => {
+        const { main, linked, other } = openThree();
+        edit(other, (d) => {
+            d.anchors[0].x = 7;
+        });
+        receive(linked, deliver(other, main));
+        use(main);
+        main.model.removeGlyph('A');
+        const deletion = main.out.splice(0);
+        setWidth(linked, 508);
+        deliver(linked, main, FROM_LINKED);
+        receive(linked, deletion, FROM_MAIN);
+        correct(main, linked);
+        const items = Object.fromEntries(
+            main.engine
+                .getChangeLog()
+                .map((entry) => [
+                    entry.replayLimit === 'lost' ? 'lost' : 'deletion',
+                    entry.historyItemId
+                ])
+        );
+        expect(Object.keys(items).sort()).toEqual(['deletion', 'lost']);
+        expect(main.engine.whyItemStays(items.deletion)).toBeNull();
+        expect(main.engine.whyItemStays(items.lost)).toBeNull();
+        expect(main.engine.undo()).not.toBeNull();
+        expect(width(main)).toBe(500);
+        expect(stored(main).anchors[0].x).toBe(7);
+        deliver(main, linked, FROM_MAIN);
+        expect(width(linked)).toBe(500);
+    });
+
     test('a linked window doesn’t undo while the glyph is put away', () => {
         const { main, linked } = openThree();
         setWidth(linked, 508);
@@ -1926,7 +1957,7 @@ describe('a glyph that came back', () => {
  * Main has put glyph b away when a step for A and b comes from the linked
  * window. The part for A has lost; the one for b waits until b is loaded.
  */
-describe('undo in main of a step of which one part lost', () => {
+describe('undo in main of a step of which one part waits', () => {
     const previousRole = window.windowRole;
     let sync;
     let windows;
@@ -1968,7 +1999,7 @@ describe('undo in main of a step of which one part lost', () => {
             isAwaited: engine.awaitsHistoryItem
         }).nextUndoHistoryItemId;
     const expectToWait = () => {
-        expectRefused(windows.main);
+        expectRefused(windows.main, 'undo', 'blocked:document-not-loaded');
         expect(windows.main.refusedItems).toEqual([nextUndo()]);
         expect(nextUndo()).toMatch(/^linked:/);
         windows.main.problems.length = 0;
@@ -1978,6 +2009,30 @@ describe('undo in main of a step of which one part lost', () => {
         expect(anchorX(win)).toBe(7);
         expect(replay(win)).not.toBeNull();
         expect(anchorX(win)).toBe(100);
+    };
+
+    /** Main puts b away; the linked window makes the step. */
+    const startStep = () => {
+        const { main, linked } = windows;
+        stateOfB = main.engine.encodeDocumentState('glyph:id-b');
+        use(main);
+        expect(main.engine.unloadCleanGlyphDocuments(['id-A'])).toEqual([
+            'id-b'
+        ]);
+        commitDrawings(
+            linked,
+            Object.fromEntries(
+                ['A', 'b'].map((name) => [
+                    name,
+                    { ...stored(linked, 'M1', name), width: 600 }
+                ])
+            ),
+            'M1',
+            'edit'
+        );
+        windows.step = linked.out.splice(0);
+        use(main);
+        sync = new WindowSync(main.engine, 'waits');
     };
 
     beforeEach(() => {
@@ -2000,25 +2055,7 @@ describe('undo in main of a step of which one part lost', () => {
             d.width = 777;
         });
         deliver(other, main);
-        stateOfB = main.engine.encodeDocumentState('glyph:id-b');
-        use(main);
-        expect(main.engine.unloadCleanGlyphDocuments(['id-A'])).toEqual([
-            'id-b'
-        ]);
-        commitDrawings(
-            linked,
-            Object.fromEntries(
-                ['A', 'b'].map((name) => [
-                    name,
-                    { ...stored(linked, 'M1', name), width: 600 }
-                ])
-            ),
-            'M1',
-            'edit'
-        );
-        windows.step = linked.out.splice(0);
-        use(main);
-        sync = new WindowSync(main.engine, 'waits');
+        startStep();
     });
     afterEach(() => {
         sync.destroy();
@@ -2068,6 +2105,23 @@ describe('undo in main of a step of which one part lost', () => {
         expectToWait();
         loadB();
         expectStepUndone();
+    });
+
+    test('waits as well when no part lost, and undoes both', () => {
+        sync.destroy();
+        windows = openThree();
+        startStep();
+        receiveStep(windows.step);
+        expect(widths()).toEqual([600, undefined]);
+        expectToWait();
+        expect(widths()).toEqual([600, undefined]);
+        loadB();
+        expect(widths()).toEqual([600, 600]);
+        expect(replay(windows.main)).not.toBeNull();
+        expect(widths()).toEqual([500, 500]);
+        expect(windows.main.problems).toEqual([]);
+        expect(replay(windows.main, 'redo')).not.toBeNull();
+        expect(widths()).toEqual([600, 600]);
     });
 
     test('goes on when the window closes after it sent the step', () => {

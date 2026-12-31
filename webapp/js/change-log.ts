@@ -1697,10 +1697,14 @@ export function resolveHistoryTargetItem(
 
 /** Whether collaborators’ values stand in place of all that is here of the item. */
 export function hasOnlyLostEntries({ entries }: HistoryStackItem): boolean {
-    const replayable = entries.filter(isReplayableHistoryEntry);
+    // One that lost to the deletion of its glyph has no values to replay.
+    const written = entries.filter(
+        (entry) =>
+            entry.replayLimit === 'lost' || isReplayableHistoryEntry(entry)
+    );
     return (
-        replayable.length > 0 &&
-        replayable.every(({ replayLimit }) => replayLimit === 'lost')
+        written.length > 0 &&
+        written.every(({ replayLimit }) => replayLimit === 'lost')
     );
 }
 
