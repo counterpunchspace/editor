@@ -398,6 +398,31 @@ describe.each(Object.keys(PEN_POINTS))('the pen points of %s', (kind) => {
         expectRefused(linked);
     });
 
+    test('points that share a place for a while can be undone', () => {
+        const { main } = openPen();
+        const steps = [
+            setWidth,
+            (win) => change(win, (list) => void (list[1].t = 1)),
+            (win) => change(win, (list) => void (list[1].width = 26)),
+            (win) => change(win, (list) => void (list[1].t = 0.7))
+        ];
+        const states = steps.map((step) => {
+            const before = penPoints(main);
+            step(main);
+            return before;
+        });
+        const last = penPoints(main);
+        for (const before of states.toReversed()) {
+            expect(replay(main)).not.toBeNull();
+            expect(penPoints(main)).toEqual(before);
+        }
+        for (const after of [...states.slice(1), last]) {
+            expect(replay(main, 'redo')).not.toBeNull();
+            expect(penPoints(main)).toEqual(after);
+        }
+        expect(main.problems).toEqual([]);
+    });
+
     test('each of several new pen points is stored as it is', () => {
         const { main } = openPen();
         const others = [point('x', 0.6, 1), point('y', 0.2, 2)];
