@@ -43,7 +43,12 @@ function writtenClocks(update: Uint8Array): Map<number, [number, number]> {
     }
 }
 
-type Entry<T> = { row: T; written: Map<number, [number, number]> };
+type Entry<T> = {
+    row: T;
+    written: Map<number, [number, number]>;
+    /** The first clock it was found to lack. */
+    lacks?: { client: number; need: number };
+};
 
 /**
  * A stand-in for the document as far as the room has it, given the rows still
@@ -52,6 +57,7 @@ type Entry<T> = { row: T; written: Map<number, [number, number]> };
  */
 class KnownClocks<T extends WalRow> {
     private _doc = new Y.Doc();
+    private _knownUntil = new Map<number, number>();
     private _placedUntil = new Map<number, number>();
     /** By client, the ranges that rows write, the first one last. */
     private _writers = new Map<number, Array<[number, number]>>();
@@ -76,22 +82,33 @@ class KnownClocks<T extends WalRow> {
         }
     }
 
-    fits({ row }: Entry<T>): boolean {
+    fits(entry: Entry<T>): boolean {
+        const { lacks } = entry;
+        // Two windows that built on each other’s edits in turn: asking about
+        // every waiting row after every placed one would take seconds.
+        if (lacks && this._knownClock(lacks.client) < lacks.need) return false;
         try {
-            assertUpdateIntegrates(this._doc, row.updateBytes, 'log');
+            assertUpdateIntegrates(this._doc, entry.row.updateBytes, 'log');
             return true;
         } catch (error) {
             if (!(error instanceof ClockGapError)) return true;
             const { client } = error;
-            if (this._writers.has(client)) return false;
+            if (this._writers.has(client)) {
+                entry.lacks = error;
+                return false;
+            }
             this._writers.set(client, []);
             this._advance(client);
-            return this.fits({ row, written: new Map() });
+            return this.fits(entry);
         }
     }
 
     destroy(): void {
         this._doc.destroy();
+    }
+
+    private _knownClock(client: number): number {
+        return this._knownUntil.get(client) ?? 0;
     }
 
     private _placed(client: number): number {
@@ -105,9 +122,10 @@ class KnownClocks<T extends WalRow> {
             ranges.pop();
         const next = ranges[ranges.length - 1];
         const until = next ? Math.max(next[0], placed) : ALL_CLOCKS;
-        const from = this._doc.getStateClock(client);
-        if (until > from)
-            Y.applyUpdate(this._doc, collectedClocks(client, from, until));
+        const from = this._knownClock(client);
+        if (until <= from) return;
+        Y.applyUpdate(this._doc, collectedClocks(client, from, until));
+        this._knownUntil.set(client, until);
     }
 }
 

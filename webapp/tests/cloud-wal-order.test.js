@@ -140,6 +140,35 @@ test('a long log in order stays fast', () => {
     expect(performance.now() - start).toBeLessThan(3000);
 });
 
+test('edits of two windows that built on each other in turn stay fast', () => {
+    const { edit } = openCopies(2);
+    const updates = Array.from({ length: 2000 }, (_, n) =>
+        row(`t${n}`, edit(n % 2, 'width', n))
+    );
+    const rows = [1, 0].flatMap((window) =>
+        updates.filter((_, n) => n % 2 === window)
+    );
+    const start = performance.now();
+    expect(ids(inCausalOrder(rows))).toEqual(ids(updates));
+    expect(performance.now() - start).toBeLessThan(3000);
+});
+
+test('a row that deletes what another row makes later goes after it', () => {
+    const { edit } = openCopies(2);
+    const made = [edit(0, 'width', 1), edit(0, 'height', 2)];
+    const own = edit(1, 'depth', 3);
+    const deleted = edit(1, 'height', null);
+    const rows = [
+        row('merged', Y.mergeUpdates([own, deleted])),
+        row('own', own),
+        row('deleted', deleted),
+        row('made 0', made[0]),
+        row('made 1', made[1])
+    ];
+    const ordered = inCausalOrder(rows);
+    expect(applyInOrder(new Y.Doc(), ordered)).toEqual({ width: 1, depth: 3 });
+});
+
 test('the log itself keeps what it holds; new rows go after the reordered ones', async () => {
     const { edit } = openCopies(1);
     const [t1, t2, t3] = [1, 2, 3].map((n) => edit(0, 'width', n));
