@@ -16055,13 +16055,16 @@ export class PatchSyncEngine {
     /**
      * The entries near what a collaborator changed, by what they write.
      * Elsewhere the documents can hold nothing but this user’s edits. Those
-     * of a packet are all of `packetDocumentId`, if that is a glyph’s.
+     * of a packet are all of `packetDocumentId`, if that is a glyph’s; with
+     * `all` they count wherever they are.
      */
     private _historyGroupsNearCollaborators(
         entries: ChangeLogEntry[],
-        packetDocumentId = ''
+        packetDocumentId = '',
+        all = false
     ): HistoryGroup[] {
         if (
+            !all &&
             !this._collaboratorTouches.length &&
             this._droppedCollaboratorTouchMaxSeq === null
         )
@@ -16092,7 +16095,8 @@ export class PatchSyncEngine {
                 path[0] === 'glyphs' && path.length > 1
                     ? documentIdOf(entry, String(path[1]))
                     : undefined;
-            if (!this._isTouchedByCollaborator(path, documentId)) continue;
+            if (!all && !this._isTouchedByCollaborator(path, documentId))
+                continue;
             const isInDrawing =
                 path[0] === 'glyphs' && path[2] === 'layers' && path.length > 4;
             const part = isInDrawing ? drawingPart(path) : null;
@@ -16211,8 +16215,9 @@ export class PatchSyncEngine {
     /**
      * Main calls this before it applies an edit of another window of this
      * user; what it returns, after. The edit’s entries then say what the edit
-     * changed here, whatever that window knew. Null when no collaborator
-     * changed anything near it.
+     * changed here, whatever that window knew. Null when it knew all there
+     * is: no collaborator changed anything near it, and the glyph isn’t
+     * deleted here.
      */
     private _watchRelayedEdit(
         entries: ChangeLogEntry[],
@@ -16222,7 +16227,8 @@ export class PatchSyncEngine {
         const places = new Map(entries.map((entry, index) => [entry, index]));
         const groups = this._historyGroupsNearCollaborators(
             entries.filter(({ historyAction }) => historyAction === 'change'),
-            documentId
+            documentId,
+            this.isEmptyGlyphDocument(documentId)
         ).map((group) => ({
             group,
             indices: group.entries.map((entry) => places.get(entry)!),
@@ -25201,8 +25207,11 @@ export class PatchSyncEngine {
             );
             return true;
         }
+        const since = () => this._changeLog.slice(Math.min(...item.entrySeqs));
         const matchesPath = createHistoryPathOverlapMatcher(
-            eligibleEntries.flatMap(conflictPathsByIdsForEntry)
+            eligibleEntries.flatMap((entry) =>
+                conflictPathsByIdsForEntry(entry, since)
+            )
         );
         for (let i = this._collaboratorTouches.length - 1; i >= 0; i -= 1) {
             const touch = this._collaboratorTouches[i];

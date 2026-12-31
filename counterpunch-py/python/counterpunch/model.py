@@ -1004,6 +1004,7 @@ class Node(_HeldChild):
         )
 
     def _raw_pen_points(self) -> list[dict[str, Any]]:
+        """In stored order: one that moves past another keeps its place in the list."""
         fs = self._data().get("format_specific") or {}
         ud = fs.get("com.schriftgestalt.Glyphs.userData")
         if not isinstance(ud, dict):
@@ -1031,12 +1032,10 @@ class Node(_HeldChild):
                     if abs(clamped - 1.0) > 1e-6:
                         entry[prog_key] = clamped
             out.append(entry)
-        out.sort(key=lambda e: e["t"])
         return out
 
     def _write_pen_points(self, specs: list[dict[str, Any]]) -> None:
-        sorted_specs = sorted(specs, key=lambda e: float(e.get("t", 0.0)))
-        payload = None if not sorted_specs else json.dumps(sorted_specs)
+        payload = json.dumps(specs) if specs else None
         self._font._backend.set_node_pen_points_json(
             self._glyph_name, self._drawing_id, self._shape_index, self._node_index, payload
         )
@@ -1044,7 +1043,8 @@ class Node(_HeldChild):
     @property
     def penPoints(self) -> list[PenPoint]:
         """Glyphs 4 pen points attached to this node and its incoming segment, sorted by `t`."""
-        return [PenPoint(self, i) for i in range(len(self._raw_pen_points()))]
+        specs = self._raw_pen_points()
+        return [PenPoint(self, i) for i in sorted(range(len(specs)), key=lambda i: specs[i]["t"])]
 
     @property
     def penPoint(self) -> PenPoint | None:
@@ -1107,17 +1107,22 @@ class Node(_HeldChild):
         specs = self._raw_pen_points()
         existing = next((i for i, s in enumerate(specs) if abs(s["t"] - tv) < 1e-5), None)
         if existing is not None:
-            specs[existing] = entry
+            idx = existing
+            specs[idx] = entry
         else:
-            specs.append(entry)
-        specs.sort(key=lambda e: e["t"])
+            idx = next((i for i, s in enumerate(specs) if s["t"] > tv), len(specs))
+            specs.insert(idx, entry)
         self._write_pen_points(specs)
-        final_idx = next((i for i, s in enumerate(specs) if abs(s["t"] - tv) < 1e-5), 0)
-        return PenPoint(self, final_idx)
+        return PenPoint(self, idx)
 
     def removePenPoint(self, index_or_pp: int | PenPoint) -> None:
         """Remove a pen point by index or `PenPoint` reference."""
-        idx = index_or_pp._index if isinstance(index_or_pp, PenPoint) else int(index_or_pp)
+        if not isinstance(index_or_pp, PenPoint):
+            points = self.penPoints
+            if not 0 <= int(index_or_pp) < len(points):
+                return
+            index_or_pp = points[int(index_or_pp)]
+        idx = index_or_pp._index
         specs = self._raw_pen_points()
         if 0 <= idx < len(specs):
             specs.pop(idx)
@@ -1202,11 +1207,6 @@ class PenPoint:
             else:
                 cur["progOut"] = max(0.0, min(4.0, float(po)))
         specs[self._index] = cur
-        specs.sort(key=lambda e: float(e.get("t", 0.0)))
-        for idx, spec in enumerate(specs):
-            if spec is cur:
-                self._index = idx
-                break
         self._node._write_pen_points(specs)
 
     @property

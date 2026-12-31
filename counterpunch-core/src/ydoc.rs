@@ -10842,6 +10842,7 @@ pub const ATOMIC_TUPLE_ARRAY_KEYS: &[&str] = &[
     "os2_panose",
     "map",
     "axisRules",
+    "lastPos",
 ];
 
 /// The flat drawing list and the indexed-map pair the Y.Doc stores it as.
@@ -11148,16 +11149,24 @@ pub fn replace_json_map_entry(
     let Some(yrs::types::Value::YMap(existing)) = map.get(txn, key) else {
         return set_json_map_entry(txn, map, key, value);
     };
-    for (child_key, child_value) in object {
-        replace_json_map_entry(txn, &existing, child_key, child_value)?;
+    replace_json_map(txn, &existing, object)
+}
+
+fn replace_json_map(
+    txn: &mut yrs::TransactionMut,
+    map: &yrs::MapRef,
+    object: &JsonMap<String, JsonValue>,
+) -> Result<(), String> {
+    for (key, value) in object {
+        replace_json_map_entry(txn, map, key, value)?;
     }
-    let stale: Vec<String> = existing
+    let stale: Vec<String> = map
         .keys(txn)
-        .filter(|child_key| !object.contains_key(*child_key))
+        .filter(|key| !object.contains_key(*key))
         .map(str::to_string)
         .collect();
-    for child_key in stale {
-        existing.remove(txn, &child_key);
+    for key in stale {
+        map.remove(txn, &key);
     }
     Ok(())
 }
@@ -11178,7 +11187,7 @@ pub fn write_json_array_entry(
         return fill_json_array(txn, &child, items);
     }
     if let Some(yrs::types::Value::YArray(existing)) = map.get(txn, key) {
-        return diff_json_array(txn, &existing, items);
+        return diff_json_array_entry(txn, key, &existing, items);
     }
     let child: yrs::ArrayRef = map.insert(txn, key, ArrayPrelim::from(Vec::<Any>::new()));
     fill_json_array(txn, &child, items)
@@ -11287,6 +11296,104 @@ pub fn diff_json_array(
                 insert_json_array_value(txn, array, cursor, &next[index])?;
                 cursor += 1;
             }
+        }
+    }
+    Ok(())
+}
+
+/// Writes `next` to the list stored under `key`.
+pub fn diff_json_array_entry(
+    txn: &mut yrs::TransactionMut,
+    key: &str,
+    array: &yrs::ArrayRef,
+    next: &[JsonValue],
+) -> Result<(), String> {
+    if key == crate::expand_strokes::PEN_POINTS_KEY {
+        write_pen_points(txn, array, next)
+    } else {
+        diff_json_array(txn, array, next)
+    }
+}
+
+/// How well `next` continues the stored pen point `current`; `None` when it is
+/// another one. A pen stroke’s points have ids, those of a node only a place.
+fn pen_point_match(current: &JsonValue, next: &JsonValue) -> Option<u64> {
+    if json_values_equal(current, next) {
+        return Some(1000);
+    }
+    let (was, is) = (current.as_object()?, next.as_object()?);
+    let equal = |key: &str| match (was.get(key), is.get(key)) {
+        (Some(left), Some(right)) => json_values_equal(left, right),
+        (None, None) => true,
+        _ => false,
+    };
+    if !equal("id") {
+        return None;
+    }
+    if is.contains_key("id") || equal("t") {
+        return Some(900);
+    }
+    let same_values = is.keys().filter(|key| was.contains_key(*key) && equal(key));
+    // One that kept a value counts more than several that kept none.
+    Some(1 + 10 * same_values.count().min(80) as u64)
+}
+
+/// Writes a list of pen points value by value: one that stays keeps its map,
+/// so what somebody else changes in it at the same time stays too, and it
+/// never becomes two points (CT-117).
+fn write_pen_points(
+    txn: &mut yrs::TransactionMut,
+    array: &yrs::ArrayRef,
+    next: &[JsonValue],
+) -> Result<(), String> {
+    let current: Vec<JsonValue> = array
+        .iter(txn)
+        .map(|value| yval_to_json(txn, value))
+        .collect();
+    let (rows, columns) = (current.len(), next.len());
+    if rows.saturating_mul(columns) > MAX_LCS_DP_CELLS {
+        return diff_json_array(txn, array, next);
+    }
+    // best[i][j]: the best match of the points from i on with those from j on.
+    let stride = columns + 1;
+    let mut best = vec![0u64; (rows + 1) * stride];
+    let mut matches = vec![None; rows * columns];
+    for i in (0..rows).rev() {
+        for j in (0..columns).rev() {
+            let matched = pen_point_match(&current[i], &next[j]);
+            matches[i * columns + j] = matched;
+            let kept = matched.map_or(0, |value| value + best[(i + 1) * stride + j + 1]);
+            best[i * stride + j] = kept
+                .max(best[(i + 1) * stride + j])
+                .max(best[i * stride + j + 1]);
+        }
+    }
+    let (mut i, mut j, mut place) = (0, 0, 0u32);
+    while i < rows || j < columns {
+        let score = best[i * stride + j];
+        let is_kept = i < rows
+            && j < columns
+            && matches[i * columns + j]
+                .is_some_and(|value| value + best[(i + 1) * stride + j + 1] == score);
+        if is_kept {
+            if !json_values_equal(&current[i], &next[j]) {
+                match (array.get(txn, place), &next[j]) {
+                    (Some(yrs::types::Value::YMap(point)), JsonValue::Object(values)) => {
+                        replace_json_map(txn, &point, values)?;
+                    }
+                    _ => {
+                        array.remove(txn, place);
+                        insert_json_array_value(txn, array, place, &next[j])?;
+                    }
+                }
+            }
+            (i, j, place) = (i + 1, j + 1, place + 1);
+        } else if i < rows && best[(i + 1) * stride + j] == score {
+            array.remove(txn, place);
+            i += 1;
+        } else {
+            insert_json_array_value(txn, array, place, &next[j])?;
+            (j, place) = (j + 1, place + 1);
         }
     }
     Ok(())
@@ -13023,9 +13130,9 @@ use crate::handles::generate_stable_id;
 use crate::ydoc::yval_to_json;
 use crate::ydoc_read::{from_yval, read_keyed_pair_ids, SkippedPairTrace, YDocReadError};
 use crate::ydoc_write::{
-    array_edits, diff_json_array, ensure_glyph_offset_format_v2, fill_json_array,
-    json_values_equal, read_drawing_geometry, replace_json_map_entry, set_json_map_entry,
-    with_canonical_component_transforms, write_drawing_geometry, write_kern_groups_map,
+    array_edits, diff_json_array, diff_json_array_entry, ensure_glyph_offset_format_v2,
+    fill_json_array, json_values_equal, read_drawing_geometry, replace_json_map_entry,
+    set_json_map_entry, with_canonical_component_transforms, write_drawing_geometry, write_kern_groups_map,
     write_membership_map, ArrayEdit, ATOMIC_TUPLE_ARRAY_KEYS, DRAWING_FORMAT_SPECIFIC_KEY,
 };
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -13760,7 +13867,7 @@ fn merge_ymap_value_entry(
                     fill_json_array(txn, &new_arr, next_arr)?;
                 }
             } else {
-                diff_json_array(txn, &existing_arr, next_arr)?;
+                diff_json_array_entry(txn, key, &existing_arr, next_arr)?;
             }
         }
         Some(existing_val) => {
@@ -15695,7 +15802,7 @@ pub fn set_ypath(
                                 fill_json_array(txn, &new_arr, next_arr)?;
                             }
                         } else {
-                            diff_json_array(txn, &existing_arr, next_arr)?;
+                            diff_json_array_entry(txn, &last_str, &existing_arr, next_arr)?;
                         }
                     }
                     Some(YValue::YMap(existing_map)) if val.is_object() => {
@@ -16489,4 +16596,68 @@ mod offset_and_typed_hydrate_tests {
     }
 }
 
+}
+
+#[cfg(test)]
+mod pen_point_tests {
+    use crate::expand_strokes::PEN_POINTS_KEY;
+    use crate::ydoc::yval_to_json;
+    use crate::ydoc_write::{json_values_equal, write_json_array_entry};
+    use serde_json::{json, Value as JsonValue};
+    use yrs::branch::{Branch, BranchID};
+    use yrs::types::Value;
+    use yrs::{Array, Doc, Map, MapRef, ReadTxn, Transact};
+
+    fn write(doc: &Doc, map: &MapRef, points: &JsonValue) {
+        let mut txn = doc.transact_mut();
+        write_json_array_entry(&mut txn, map, PEN_POINTS_KEY, points.as_array().unwrap()).unwrap();
+    }
+
+    fn map_ids<T: ReadTxn>(txn: &T, map: &MapRef) -> Vec<BranchID> {
+        let Some(Value::YArray(list)) = map.get(txn, PEN_POINTS_KEY) else {
+            panic!("the pen points are not a list");
+        };
+        list.iter(txn)
+            .map(|value| match value {
+                Value::YMap(point) => AsRef::<Branch>::as_ref(&point).id(),
+                _ => panic!("a pen point is not a map"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_changed_pen_point_keeps_its_map() {
+        for ids in [true, false] {
+            let point = |id: &str, t: f64, width: f64| {
+                if ids {
+                    json!({"id": id, "t": t, "width": width})
+                } else {
+                    json!({"t": t, "width": width})
+                }
+            };
+            let doc = Doc::new();
+            let map = doc.get_or_insert_map("format_specific");
+            write(
+                &doc,
+                &map,
+                &json!([point("a", 0.2, 10.0), point("b", 0.6, 20.0), point("c", 1.0, 30.0)]),
+            );
+            let before = map_ids(&doc.transact(), &map);
+            // “a” goes, “b” moves, a new one comes before “c”, which changes.
+            let next = json!([
+                point("b", 0.5, 20.0),
+                point("d", 0.8, 40.0),
+                point("c", 1.0, 35.0)
+            ]);
+            write(&doc, &map, &next);
+            let txn = doc.transact();
+            let after = map_ids(&txn, &map);
+            assert_eq!(after.len(), 3);
+            assert!(after[0] == before[1]);
+            assert!(after[2] == before[2]);
+            assert!(!before.contains(&after[1]));
+            let stored = map.get(&txn, PEN_POINTS_KEY).unwrap();
+            assert!(json_values_equal(&yval_to_json(&txn, stored), &next));
+        }
+    }
 }

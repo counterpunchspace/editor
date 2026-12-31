@@ -159,10 +159,26 @@ export function isWhatEntriesSay(
     const said = saidBy(entries, part, side);
     if (!said) return false;
     const held = fieldsOf(part ?? '', value, part !== null);
-    return [...said].every(
-        ([name, field]) =>
-            isSame(field, held.get(name)) ||
-            (name.endsWith(IDS) && (!field || !held.get(name)))
+    // An entry of a whole list of pen points writes all there is in it, so
+    // what it doesn’t know of counts as well.
+    const lists = [...said.keys()].filter((name) =>
+        name.endsWith(`.${PEN_POINTS_KEY}#`)
+    );
+    const isInList = (name: string): boolean =>
+        lists.some((list) => name.startsWith(`${list.slice(0, -1)}.`));
+    return (
+        [...said].every(
+            ([name, field]) =>
+                isSame(field, held.get(name)) ||
+                (name.endsWith(IDS) && (!field || !held.get(name)))
+        ) &&
+        (!lists.length ||
+            [...held].every(
+                ([name, field]) =>
+                    said.has(name) ||
+                    isSame(field, undefined) ||
+                    !isInList(name)
+            ))
     );
 }
 

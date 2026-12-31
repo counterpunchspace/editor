@@ -1280,13 +1280,7 @@ class PyodideJSBackend:
     ) -> None:
         try:
             n = self._js_node(glyph_name, drawing_id, shape_index, node_index)
-            n.clearPenPoints()
-            if payload:
-                for spec in json.loads(payload):
-                    opts = dict(spec)
-                    if "strokePos" in opts:
-                        opts["position"] = opts.pop("strokePos")
-                    n.addPenPoint(_to_js_value(opts))
+            n._writePenPoints(_to_js_value(json.loads(payload) if payload else []))
         finally:
             self._invalidate_caches()
 
