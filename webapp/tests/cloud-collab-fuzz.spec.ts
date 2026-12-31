@@ -23892,11 +23892,10 @@ test.describe('cloud collaboration fuzz', () => {
                     // via `ensureSparseKerningBlockersHydrated`, commit cleanly,
                     // and converge to M.
                     if (!sparseKernCheck.ligResidentBefore) {
-                        // The hydrations above also load the family of the
-                        // glyph open in O2. Random edits can bring `a_o` into
-                        // it (`o` as a component of `q`), so it is put away
-                        // again.
-                        const family = await o2Page.evaluate(async () => {
+                        // O2 also loads glyphs in the background, with the
+                        // hydrations above. Now and then `a_o` is one of them
+                        // (seed 20013, one run of two): it is put away again.
+                        const ligature = await o2Page.evaluate(async () => {
                             const w = window as any;
                             const bridge = w.patchSyncEngine;
                             // Without a document id while it is put away.
@@ -23922,9 +23921,9 @@ test.describe('cloud collaboration fuzz', () => {
                                 isLoaded: isLoaded()
                             };
                         });
-                        if (family.wasLoaded)
+                        if (ligature.wasLoaded)
                             record(
-                                `FH-100: a_o came with the family of O2’s open glyph ${family.openGlyph} and was put away again (loaded now: ${family.isLoaded})`
+                                `FH-100: a_o was loaded in O2, with ${ligature.openGlyph} open, and was put away again (loaded now: ${ligature.isLoaded})`
                             );
                         const fh100Commit = await o2Page.evaluate(async () => {
                             const w = window as any;
