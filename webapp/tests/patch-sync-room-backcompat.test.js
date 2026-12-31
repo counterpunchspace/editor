@@ -18,6 +18,12 @@
  * helpers/canvas-structural-commands.js, and the packets v0.5.0’s canvas sent
  * from it for moving square2 by 1 (`edits.move`) and, separately, for
  * inserting a point after square1 (`edits.structure`).
+ *
+ * v0.5.0 kept a contour’s pen points as it found them in a font, and had none
+ * on nodes: it dropped a node’s `format_specific`. `v0.5.0-pen-points` is the
+ * same font after two whole-drawing commits to “A” in each station: the
+ * contour got two pen points, then the second one’s `leftWidth` went from 30
+ * to 35. `edits.width` is v0.5.0’s packet that sets its `rightWidth` to 45.
  */
 
 const fs = require('fs');
@@ -503,6 +509,74 @@ describe.each(WRITERS)('a room written by %s', (writer) => {
             const edited = compile(c.engine.encodeDocumentSet());
             expect(edited.equals(compile(readDocumentSet(writer)))).toBe(false);
         });
+    });
+});
+
+describe('the pen points v0.5.0 wrote', () => {
+    const file = JSON.parse(
+        fs.readFileSync(
+            path.join(FIXTURES, 'v0.5.0-pen-points.documentset.json'),
+            'utf8'
+        )
+    );
+    const penPoints = (json) =>
+        json.shapes[0].format_specific['com.counterpunch.pen'].penPoints;
+    const widths = (json) =>
+        penPoints(json).map(({ id, leftWidth, rightWidth }) => [
+            id,
+            leftWidth,
+            rightWidth
+        ]);
+    let c;
+    beforeEach(() => {
+        c = openCanvasWithPeer([], {
+            state: readDocumentSet('v0.5.0-pen-points'),
+            font: sourceFont()
+        });
+        c.edit('A', 'm-thin');
+    });
+    afterEach(() => c.close());
+    const setWidth = (value) =>
+        c.collaborator(
+            'A',
+            (json) => (penPoints(json)[1].leftWidth = value),
+            'm-thin'
+        );
+
+    test('are read, edited in place, undone and compiled', () => {
+        const before = c.mine('A', 'm-thin');
+        expect(widths(before)).toEqual([
+            ['pp_0', 20, 20],
+            ['pp_1', 35, 30]
+        ]);
+        setWidth(50);
+        expect(widths(c.mine('A', 'm-thin'))[1]).toEqual(['pp_1', 50, 30]);
+        compile(c.engine.encodeDocumentSet());
+        expect(c.peer.undo('A', 'm-thin')).not.toBeNull();
+        expect(c.mine('A', 'm-thin')).toEqual(before);
+    });
+
+    // v0.5.0 replaces a pen point it changes, and this version’s edit of the
+    // one it replaced goes with it.
+    test('stay one each when v0.5.0 edits one at the same time', () => {
+        const takeOldEdit = (engine) => {
+            for (const { documentId, bytes, message } of file.edits.width)
+                engine.applyRemoteUpdate(
+                    new Uint8Array(Buffer.from(bytes, 'base64')),
+                    undefined,
+                    [message],
+                    documentId,
+                    { captureInUndo: false, fromCollaborator: true }
+                );
+        };
+        takeOldEdit(c.engine);
+        setWidth(50);
+        takeOldEdit(c.peer);
+        expect(c.theirs('A', 'm-thin')).toEqual(c.mine('A', 'm-thin'));
+        expect(widths(c.mine('A', 'm-thin'))).toEqual([
+            ['pp_0', 20, 20],
+            ['pp_1', 35, 45]
+        ]);
     });
 });
 
