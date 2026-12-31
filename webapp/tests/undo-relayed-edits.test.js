@@ -1564,3 +1564,115 @@ describe('the work an undo or a packet takes', () => {
         expect(contourQ(stored(main, 'M2')).nodes[1].x).toBe(900);
     });
 });
+
+/** A step moves a point in both glyphs, before and after it renames them. */
+describe.each(
+    Object.entries({
+        chain: { b: 'c', A: 'b' },
+        swap: { A: 'b', b: 'A' }
+    })
+)('a step that reuses a name in a %s', (_what, renames) => {
+    const glyphs = (win) =>
+        Object.fromEntries(
+            document(win).glyphs.map((glyph) => [glyph.id, glyph])
+        );
+    const xOf = (win, id) =>
+        glyphs(win)[id].layers[0].shapes[0].nodes.map(({ x }) => x);
+    const setX = (win, name, at, x) => {
+        const [drawing] = win.model.findGlyph(name).drawings;
+        drawing.shapes[0].asPath().nodes[at].x = x;
+    };
+    const step = (win, change) => {
+        use(win);
+        win.engine.beginTransaction('step', null, {
+            compileChangeSource: 'keyboard-outline',
+            compileEditType: null
+        });
+        change();
+        win.engine.endTransaction();
+    };
+    const run = (win, order) =>
+        step(win, () => {
+            const names = { A: 'A', b: 'b' };
+            const move = (at, xs) => {
+                setX(win, names.A, at, xs[0]);
+                setX(win, names.b, at, xs[1]);
+            };
+            if (order !== 'after') move(1, [11, 12]);
+            win.model.renameGlyphs(new Map(Object.entries(renames)));
+            Object.assign(names, renames);
+            if (order !== 'before') move(0, [21, 22]);
+        });
+    /** What the font shows, which undo updates by name. */
+    const shown = (win) =>
+        clone(win.engine.getFontJsonSnapshot()).glyphs.map(
+            ({ id, name, layers }) => [
+                id,
+                name,
+                layers[0].shapes[0].nodes.map(({ x }) => x)
+            ]
+        );
+    const expectShown = (win) =>
+        expect(shown(win).sort()).toEqual(
+            Object.values(glyphs(win))
+                .map(({ id, name }) => [id, name, xOf(win, id)])
+                .sort()
+        );
+
+    describe.each(['before', 'after', 'both'])('edits %s', (order) => {
+        test('alone', () => {
+            const { main } = openThree();
+            const start = glyphs(main);
+            run(main, order);
+            const end = glyphs(main);
+            expect([end['id-A'].name, end['id-b'].name]).toEqual([
+                renames.A,
+                renames.b
+            ]);
+            for (let round = 0; round < 2; round += 1) {
+                use(main);
+                expect(main.engine.undo()).not.toBeNull();
+                expect(glyphs(main)).toEqual(start);
+                expectShown(main);
+                expect(main.engine.redo()).not.toBeNull();
+                expect(glyphs(main)).toEqual(end);
+                expectShown(main);
+            }
+        });
+
+        test.each(['main', 'linked'])(
+            'relayed near a collaborator’s, undone in %s',
+            (name) => {
+                const windows = openThree();
+                const { main, linked, other } = windows;
+                const share = () => {
+                    deliver(linked, main, FROM_LINKED);
+                    const packets = main.out.splice(0);
+                    receive(linked, packets, FROM_MAIN);
+                };
+                step(other, () => setX(other, 'A', 2, 900));
+                deliver(other, main);
+                run(linked, order);
+                share();
+                expectShown(main);
+                const end = glyphs(main);
+                const win = windows[name];
+                for (let round = 0; round < 2; round += 1) {
+                    use(win);
+                    expect(win.engine.undo()).not.toBeNull();
+                    share();
+                    expect(glyphs(main)['id-A'].name).toBe('A');
+                    expect(glyphs(main)['id-b'].name).toBe('b');
+                    expect(xOf(main, 'id-A')).toEqual([0, 300, 900, 200, 0]);
+                    expect(xOf(main, 'id-b')).toEqual([0, 10, 10]);
+                    expectShown(main);
+                    use(win);
+                    expect(win.engine.redo()).not.toBeNull();
+                    share();
+                    expect(glyphs(main)).toEqual(end);
+                    expectShown(main);
+                }
+            }
+        );
+    });
+});

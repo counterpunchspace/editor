@@ -425,8 +425,8 @@ describe('per-document outbox', () => {
             bridge._applyHistoryReplayEntry(
                 entry,
                 'undo',
-                [],
-                new Map([[entry, path]])
+                new Map([[entry, path]]),
+                'glyph:A'
             )
         ).toThrow(DrawingInvariantError);
         bridge.destroy();

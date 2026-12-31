@@ -255,7 +255,9 @@ describe.each(WRITERS)('a room written by %s', (writer) => {
         engine.endTransaction();
 
         expect(
-            engine._readReplaySnapshot('glyphs.space.layers.space-free')
+            engine._readEntrySnapshot({
+                path: 'glyphs.space.layers.space-free'
+            })
         ).toMatchObject({
             width: 245,
             master: { type: 'FreeFloating' },

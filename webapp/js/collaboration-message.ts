@@ -28,6 +28,8 @@ export type CollaborationChangeDescriptor = {
     replayNewValue?: unknown;
     /** Only between windows of one user (`withFullReplayValues`). */
     itemIds?: (string | null)[];
+    /** The same. */
+    documentId?: string;
 };
 
 export type CollaborationMessageMetadata = {
@@ -286,11 +288,12 @@ export function withFullReplayValues(
             change.replayNewValue !== undefined
                 ? change.replayNewValue
                 : historyReplayValue(entry, 'redo');
-        const { itemIds } = entry;
+        const { itemIds, documentId } = entry;
         if (
             replayOldValue === change.replayOldValue &&
             replayNewValue === change.replayNewValue &&
-            (!itemIds || change.itemIds)
+            (!itemIds || change.itemIds) &&
+            (!documentId || change.documentId)
         ) {
             return change;
         }
@@ -298,6 +301,7 @@ export function withFullReplayValues(
         return {
             ...change,
             ...(itemIds ? { itemIds } : {}),
+            ...(documentId ? { documentId } : {}),
             replayOldValue:
                 getRustDocHandle(replayOldValue) !== null
                     ? cloneValue(replayOldValue)
@@ -326,12 +330,13 @@ export function toWireReplayValues(
         if (
             replayOldValue === change.replayOldValue &&
             replayNewValue === change.replayNewValue &&
-            !change.itemIds
+            !change.itemIds &&
+            !change.documentId
         ) {
             return change;
         }
         stripped = true;
-        const { itemIds: _itemIds, ...wire } = change;
+        const { itemIds: _itemIds, documentId: _documentId, ...wire } = change;
         return { ...wire, replayOldValue, replayNewValue };
     });
     return stripped ? { ...envelope, changes } : envelope;
@@ -547,6 +552,7 @@ export function createChangeLogEntriesFromCollaborationMessageEnvelope(
             undoScope: envelope.metadata.undoScope,
             path: change.path,
             itemIds: change.itemIds,
+            documentId: change.documentId,
             oldValue: undefined,
             newValue: undefined,
             editSource: envelope.metadata.editSource ?? null,

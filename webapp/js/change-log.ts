@@ -537,6 +537,11 @@ export interface ChangeLogEntry {
      */
     itemIds?: (string | null)[];
     /**
+     * The document of the glyph `path` names, as names change and are used
+     * again. Not part of the cloud’s protocol.
+     */
+    documentId?: string;
+    /**
      * Set by main on another window’s edit that met a collaborator’s: the
      * collaborator’s value stands ('lost'), or the entry’s values can’t be
      * told ('unknown'). An item with an unknown entry is never undone or
@@ -657,6 +662,7 @@ function buildChangeLogEntry(
         op: fields.op,
         path: fields.path,
         ...(fields.itemIds ? { itemIds: fields.itemIds } : {}),
+        ...(fields.documentId ? { documentId: fields.documentId } : {}),
         ...(fields.replayLimit ? { replayLimit: fields.replayLimit } : {}),
         oldValue: fields.oldValue,
         newValue: fields.newValue,

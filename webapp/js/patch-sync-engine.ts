@@ -551,6 +551,7 @@ export type HistoryCorrection = {
         | 'op'
         | 'path'
         | 'itemIds'
+        | 'documentId'
         | 'replayOldValue'
         | 'replayNewValue'
         | 'replayLimit'
@@ -4678,8 +4679,9 @@ export class PatchSyncEngine {
         );
     }
     /**
-     * Note the stored id of every item the operations name by its place,
-     * before they are written (see history-items.ts).
+     * Note the glyph document each operation writes, and the stored id of
+     * every item it names by its place, before they are written (see
+     * history-items.ts).
      */
     private _recordItemIds(
         operations: TransactionBufferedOperation[],
@@ -4688,6 +4690,12 @@ export class PatchSyncEngine {
         const paths = operations.map((operation) =>
             this._toYDocPath(operation.applyPath ?? operation.path)
         );
+        paths.forEach((path, index) => {
+            const glyphId =
+                path[0] === 'glyphs' &&
+                this._glyphIdByName.get(String(path[1]));
+            if (glyphId) entries[index].documentId = glyphDocumentId(glyphId);
+        });
         if (!paths.some(namesItemByPlace)) return;
         const items = this._historyItems();
         operations.forEach((operation, index) => {
@@ -4727,6 +4735,7 @@ export class PatchSyncEngine {
         extraRenames: GlyphRename[] = []
     ): string {
         if (!entry.path || entry.path === 'font') return FONT_CORE_DOCUMENT_ID;
+        if (entry.documentId) return entry.documentId;
         const segments = this._resolveStationPathForHistoryEntry(
             entry,
             this._toYDocPath(this._parseEntryPath(entry.path))
@@ -9850,6 +9859,35 @@ export class PatchSyncEngine {
                     this._workerDocumentUnloadCallback?.([evictedDocId]);
                 }
             }
+        }
+    }
+    /** The name index as undo or redo of a step’s entries leaves it. */
+    private _replayGlyphNames(
+        entries: ChangeLogEntry[],
+        direction: 'undo' | 'redo'
+    ): void {
+        const names = new Map<string, string>();
+        for (const entry of entries) {
+            const glyphId = glyphIdFromDocumentId(entry.documentId ?? '');
+            const path = this._getPathSegments(entry.path);
+            const name = this._getHistoryReplayValue(entry, direction);
+            const isName =
+                path[0] === 'glyphs' && path[2] === 'name' && path.length === 3;
+            if (glyphId && isName && typeof name === 'string')
+                names.set(glyphId, name);
+        }
+        if (!names.size) {
+            this._applyGlyphNameRemapsFromEntries(entries, direction);
+            return;
+        }
+        for (const glyphId of names.keys())
+            this._deleteGlyphNameIfOwned(
+                this._glyphNameById.get(glyphId) ?? '',
+                glyphId
+            );
+        for (const [glyphId, name] of names) {
+            this._glyphIdByName.set(name, glyphId);
+            this._glyphNameById.set(glyphId, name);
         }
     }
     private _applyGlyphNameRemapsFromEntries(
@@ -15717,15 +15755,39 @@ export class PatchSyncEngine {
         return everyPathCovered ? workerReplayTargets : null;
     }
     /** Public JSON of a glyph or drawing root, or null when absent. */
-    private _readReplaySnapshot(entryPath: string): unknown {
-        const path = this._toYDocPath(this._parseEntryPath(entryPath));
-        if (this._isGlyphRootPath(path)) {
-            return this._readNormalizedGlyphSnapshotFromYDoc(String(path[1]), {
-                ignoreExisting: true
-            });
-        }
-        const value = this.getYValue(path);
-        return value instanceof Y.Map ? fromYType(value) : null;
+    private _readReplaySnapshot(
+        path: EntryPath,
+        documentId: string | undefined
+    ): unknown {
+        const value = this._storedAt(path, documentId);
+        if (!(value instanceof Y.Map) || !value.size) return null;
+        return this._isGlyphRootPath(path)
+            ? this._normalizeGlyphSnapshot(fromYType(value), undefined, {
+                  strictDrawings: true,
+                  ignoreExisting: true,
+                  cloneIncoming: false
+              })
+            : fromYType(value);
+    }
+    private _readEntrySnapshot({ path, documentId }: ChangeLogEntry): unknown {
+        return this._readReplaySnapshot(
+            this._toYDocPath(this._parseEntryPath(path)),
+            documentId
+        );
+    }
+    /** What is stored at `path`; `documentId` is its glyph’s, if known. */
+    private _storedAt(
+        path: EntryPath,
+        documentId: string | undefined
+    ): unknown {
+        const glyphId = documentId && glyphIdFromDocumentId(documentId);
+        if (!glyphId) return this.getYValue(path);
+        const glyph = this._removedGlyphNameById.has(glyphId)
+            ? undefined
+            : this._docForId(documentId)?.getMap('glyph');
+        return glyph && path.length > 2
+            ? getYPath(glyph, path.slice(2))
+            : glyph;
     }
     /**
      * Envelopes may omit glyph/drawing snapshot bodies to stay under the
@@ -15745,7 +15807,7 @@ export class PatchSyncEngine {
             const index = fillIndexByEntry.get(entry);
             if (index === undefined) return entry;
             const before = snapshotsBefore[index];
-            const after = this._readReplaySnapshot(entry.path);
+            const after = this._readEntrySnapshot(entry);
             if (this._isDeepEqual(before, after)) return entry;
             return { ...entry, replayOldValue: before, replayNewValue: after };
         });
@@ -15905,27 +15967,24 @@ export class PatchSyncEngine {
             if (!held.has(key)) held.set(key, read());
             return held.get(key);
         };
-        return ({ path: named, part, documentId, entries: [entry] }) => {
-            const path = this._pathHere(named, documentId);
+        return ({ path, part, documentId, entries: [entry] }) => {
             const [root] = path;
             if (part !== null) {
-                const at = joinPathWithGlyphSeparator(path.slice(0, 4));
-                const drawing = once(at, () => this._readReplaySnapshot(at));
+                const at = path.slice(0, 4);
+                const drawing = once([documentId, ...at].join('\0'), () =>
+                    this._readReplaySnapshot(at, documentId)
+                );
                 return isPlainRecord(drawing) ? drawing[part] : undefined;
             }
             if (this._isGlyphRootPath(path) || this._isDrawingRootPath(path))
-                return (
-                    this._readReplaySnapshot(
-                        joinPathWithGlyphSeparator(path)
-                    ) ?? undefined
-                );
+                return this._readReplaySnapshot(path, documentId) ?? undefined;
             if (root === 'masters' || root === 'instances')
                 return valueInFont(
                     once(root, () => this._readTopLevelJsonFromY(root)),
                     path,
                     entry.itemIds
                 );
-            const value = this.getYValue(path);
+            const value = this._storedAt(path, documentId);
             return value instanceof Y.Map || value instanceof Y.Array
                 ? fromYType(value)
                 : value;
@@ -15947,7 +16006,11 @@ export class PatchSyncEngine {
             return [];
         const renames = this._collectGlyphRenamesFromEntries(entries);
         const documentIds = new Map<string, string>();
-        const documentIdOf = (glyphName: string): string => {
+        const documentIdOf = (
+            entry: ChangeLogEntry,
+            glyphName: string
+        ): string => {
+            if (entry.documentId) return entry.documentId;
             if (glyphIdFromDocumentId(packetDocumentId))
                 return packetDocumentId;
             let documentId = documentIds.get(glyphName);
@@ -15965,14 +16028,17 @@ export class PatchSyncEngine {
             const path = this._toYDocPath(this._parseEntryPath(entry.path));
             const documentId =
                 path[0] === 'glyphs' && path.length > 1
-                    ? documentIdOf(String(path[1]))
+                    ? documentIdOf(entry, String(path[1]))
                     : undefined;
             if (!this._isTouchedByCollaborator(path, documentId)) continue;
             const isInDrawing =
                 path[0] === 'glyphs' && path[2] === 'layers' && path.length > 4;
             const part = isInDrawing ? drawingPart(path) : null;
             const target = part ? [...path.slice(0, 4), part] : path;
-            const key = target.join('\0');
+            // The glyph can have another name in each entry.
+            const key = (
+                documentId ? [documentId, ...target.slice(2)] : target
+            ).join('\0');
             const group = groups.get(key);
             if (group) group.entries.push(entry);
             else
@@ -16203,6 +16269,7 @@ export class PatchSyncEngine {
                 op: entry.op,
                 path: entry.path,
                 itemIds: entry.itemIds,
+                documentId: entry.documentId,
                 replayOldValue: entry.replayOldValue,
                 replayNewValue: entry.replayNewValue,
                 replayLimit: entry.replayLimit
@@ -16636,7 +16703,7 @@ export class PatchSyncEngine {
                     !isReplayableHistoryEntry(entry)
             );
             const snapshotsBefore = snapshotFillEntries.map((entry) =>
-                this._readReplaySnapshot(entry.path)
+                this._readEntrySnapshot(entry)
             );
             const settleRelayedEdit =
                 options?.fromLinkedWindow && undoableRemoteEntries.length > 0
@@ -16896,6 +16963,21 @@ export class PatchSyncEngine {
             const syncResult = effectiveRemoteEntries.length
                 ? this._syncRemoteJsonFromYDoc(effectiveRemoteEntries)
                 : null;
+            const shownGlyphId = glyphIdFromDocumentId(resolvedDocumentId);
+            const shownName =
+                shownGlyphId && this._glyphNameById.get(shownGlyphId);
+            // Entries from before a rename were read from whichever glyph has
+            // that name now, or from none.
+            if (
+                shownName &&
+                this._glyphIdByName.get(shownName) === shownGlyphId &&
+                !syncResult?.wholeGlyphs.has(shownName) &&
+                effectiveRemoteEntries.some(({ path }) => {
+                    const [root, name] = historyPathSegments(String(path));
+                    return root === 'glyphs' && name !== shownName;
+                })
+            )
+                this._patchGlyphFromYDoc(shownName);
             if (
                 clearedFormatSpecific &&
                 resolvedDocumentId.startsWith('glyph:')
@@ -23175,7 +23257,7 @@ export class PatchSyncEngine {
         const reached = new Set<string>();
         try {
             if (needsTempUndoNameRemap)
-                this._applyGlyphNameRemapsFromEntries(replayEntries, direction);
+                this._replayGlyphNames(replayEntries, direction);
             for (const entry of replayEntries) {
                 const documentId = this._documentIdForHistoryEntry(
                     entry,
@@ -23516,8 +23598,7 @@ export class PatchSyncEngine {
                         this._takeBackEntries(
                             documentId,
                             entries,
-                            replay.historyAction,
-                            replay.prepared.itemRenames
+                            replay.historyAction
                         ),
                     HISTORY_REPLAY_ORIGIN
                 );
@@ -23692,8 +23773,7 @@ export class PatchSyncEngine {
     private _takeBackEntries(
         documentId: string,
         entries: ChangeLogEntry[],
-        direction: 'undo' | 'redo',
-        itemRenames: GlyphRename[]
+        direction: 'undo' | 'redo'
     ): void {
         const opposite = direction === 'undo' ? 'redo' : 'undo';
         const written = [...entries].reverse();
@@ -23706,7 +23786,7 @@ export class PatchSyncEngine {
                 `The ${direction} of ${documentId} can’t be reversed`
             );
         for (const entry of written)
-            this._applyHistoryReplayEntry(entry, opposite, itemRenames, paths);
+            this._applyHistoryReplayEntry(entry, opposite, paths, documentId);
     }
     /**
      * Writes back what entries changed whose replay stopped at an unknown
@@ -23715,8 +23795,7 @@ export class PatchSyncEngine {
     private _takeBackStopped(
         documentId: string,
         entries: ChangeLogEntry[],
-        direction: 'undo' | 'redo',
-        itemRenames: GlyphRename[]
+        direction: 'undo' | 'redo'
     ): void {
         const opposite = direction === 'undo' ? 'redo' : 'undo';
         for (const entry of [...entries].reverse()) {
@@ -23739,8 +23818,8 @@ export class PatchSyncEngine {
                 this._applyHistoryReplayEntry(
                     entry,
                     opposite,
-                    itemRenames,
-                    new Map([[entry, found]])
+                    new Map([[entry, found]]),
+                    documentId
                 );
             // Not there to delete, or there already: not written yet.
             else if (write === 'set')
@@ -23755,7 +23834,7 @@ export class PatchSyncEngine {
         collectDeletedContent = false,
         revisionByGlyphId?: Map<string, string>
     ): void {
-        const { replayEntries, itemRenames, paths } = prepared;
+        const { replayEntries, paths } = prepared;
         const replayTouchesCatalog =
             Boolean(revisionByGlyphId && revisionByGlyphId.size > 0) &&
             prepared.buckets.some(
@@ -23766,7 +23845,7 @@ export class PatchSyncEngine {
             Record<string, { generation?: number }> | undefined;
         let replayGlyphCatalogLoaded = false;
         if (direction === 'undo')
-            this._applyGlyphNameRemapsFromEntries(replayEntries, direction);
+            this._replayGlyphNames(replayEntries, direction);
         for (const [documentId, entries] of prepared.buckets) {
             const doc = this._requireDocForId(documentId);
             assertDocumentWritable(doc, documentId, this._brokenScope);
@@ -23794,9 +23873,8 @@ export class PatchSyncEngine {
                                 this._extractHistoryReplayNodePositionSetOp(
                                     entry,
                                     direction,
-                                    itemRenames,
                                     paths,
-                                    glyphIdForDoc
+                                    documentId
                                 )
                         );
                         if (run) {
@@ -23822,8 +23900,8 @@ export class PatchSyncEngine {
                                 this._applyHistoryReplayEntry(
                                     entries[entryIdx],
                                     direction,
-                                    itemRenames,
-                                    paths
+                                    paths,
+                                    documentId
                                 );
                             }
                             continue;
@@ -23833,8 +23911,8 @@ export class PatchSyncEngine {
                     this._applyHistoryReplayEntry(
                         entries[entryIdx],
                         direction,
-                        itemRenames,
-                        paths
+                        paths,
+                        documentId
                     );
                     entryIdx += 1;
                 }
@@ -23875,14 +23953,12 @@ export class PatchSyncEngine {
                                 this._takeBackStopped(
                                     documentId,
                                     entries.slice(entryIdx, reached),
-                                    direction,
-                                    itemRenames
+                                    direction
                                 );
                                 this._takeBackEntries(
                                     documentId,
                                     entries.slice(0, entryIdx),
-                                    direction,
-                                    itemRenames
+                                    direction
                                 );
                             } catch {
                                 this.markDocumentBroken(
@@ -23905,7 +23981,7 @@ export class PatchSyncEngine {
             committed.push([documentId, entries]);
         }
         if (direction === 'redo')
-            this._applyGlyphNameRemapsFromEntries(replayEntries, direction);
+            this._replayGlyphNames(replayEntries, direction);
     }
     /**
      * The entries, or operations, from `start` on that only move nodes of one
@@ -23974,20 +24050,15 @@ export class PatchSyncEngine {
     private _extractHistoryReplayNodePositionSetOp(
         entry: ChangeLogEntry,
         direction: 'undo' | 'redo',
-        itemRenames: GlyphRename[],
         paths: PreparedHistoryReplay['paths'],
-        expectedGlyphId: string
+        documentId: string
     ): NodeMove | null {
         if (entry.op !== 'set' || entry.path === 'font') return null;
         const replayValue = this._getHistoryReplayValue(entry, direction);
         if (replayValue === undefined) return null;
-        const path = [...(paths.get(entry) ?? [])];
-        if (path[0] === 'glyphs' && path.length >= 2) {
-            path[1] = this._liveGlyphName(String(path[1]), [
-                ...normalizeGlyphRenames(entry.glyphRenames),
-                ...itemRenames
-            ]);
-        }
+        const path = this._pathHere(paths.get(entry) ?? [], documentId);
+        const expectedGlyphId = glyphIdFromDocumentId(documentId);
+        if (!expectedGlyphId) return null;
         if (
             path.length === 6 &&
             path[0] === 'glyphs' &&
@@ -24063,8 +24134,8 @@ export class PatchSyncEngine {
     private _applyHistoryReplayEntry(
         entry: ChangeLogEntry,
         direction: 'undo' | 'redo',
-        itemRenames: GlyphRename[],
-        paths: PreparedHistoryReplay['paths']
+        paths: PreparedHistoryReplay['paths'],
+        documentId: string
     ): void {
         const replayValue = this._getHistoryReplayValue(entry, direction);
         if (entry.path === 'font') {
@@ -24073,13 +24144,7 @@ export class PatchSyncEngine {
         }
         const located = paths.get(entry);
         if (!located) throw new Error(`Cannot replay ${entry.path}`);
-        const path = [...located];
-        if (path[0] === 'glyphs' && path.length >= 2) {
-            path[1] = this._liveGlyphName(String(path[1]), [
-                ...normalizeGlyphRenames(entry.glyphRenames),
-                ...itemRenames
-            ]);
-        }
+        const path = [...this._pathHere(located, documentId)];
         const featureId = this._readdedFeatureId(entry, path);
         if (featureId) path[2] = featureId;
         if (
