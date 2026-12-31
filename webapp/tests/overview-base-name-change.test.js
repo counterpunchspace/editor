@@ -181,7 +181,8 @@ describe('overview tiles of composites whose base changes its name', () => {
         }
     );
 
-    test('a base glyph deleted and restored, with its packets alone', async () => {
+    // These two worked before CT-129.
+    test('still redrawn: a base glyph deleted and restored, with its packets alone', async () => {
         const all = [];
         author.onLocalUpdate((update, message, entries, documentId) =>
             all.push({ update, message, entries, documentId })
@@ -212,7 +213,7 @@ describe('overview tiles of composites whose base changes its name', () => {
         expect(redrawn).not.toContain('unrelated');
     });
 
-    test('a base glyph deleted while this window was away', async () => {
+    test('still redrawn: a base glyph deleted while this window was away', async () => {
         const base = author.glyphDocumentIdForName('idotless');
         authorDoes(() =>
             Font.fromData(author.getFontJsonSnapshot()).removeGlyph('idotless')
