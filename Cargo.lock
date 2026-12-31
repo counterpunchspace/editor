@@ -102,7 +102,6 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "babelfont"
 version = "0.2.5"
-source = "git+https://github.com/yanone/babelfont-rs?rev=ab4dfc99bd32ff3abd3da19219065f1a1a398bb6#ab4dfc99bd32ff3abd3da19219065f1a1a398bb6"
 dependencies = [
  "chrono",
  "csv",
@@ -123,6 +122,7 @@ dependencies = [
  "ordered-float",
  "paste",
  "plist",
+ "quick-xml 0.42.0",
  "regex",
  "roxmltree",
  "serde",
@@ -1102,13 +1102,11 @@ dependencies = [
 [[package]]
 name = "glyphslib"
 version = "0.4.1"
-source = "git+https://github.com/yanone/glyphslib-rs?rev=d1a33fe21d5436409e4fb63c44521f7da8b71720#d1a33fe21d5436409e4fb63c44521f7da8b71720"
 dependencies = [
  "itertools 0.14.0",
  "openstep-plist",
  "paste",
  "serde",
- "serde_path_to_error",
  "serde_with",
  "thiserror 2.0.20",
 ]
@@ -1540,7 +1538,6 @@ dependencies = [
 [[package]]
 name = "norad"
 version = "0.19.2"
-source = "git+https://github.com/yanone/norad?rev=645b4cb69fe9443aeb2bc0607633dd2efb26651d#645b4cb69fe9443aeb2bc0607633dd2efb26651d"
 dependencies = [
  "base64 0.23.1",
  "close_already",
@@ -1616,7 +1613,6 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 [[package]]
 name = "openstep-plist"
 version = "1.1.0"
-source = "git+https://github.com/yanone/glyphslib-rs?rev=d1a33fe21d5436409e4fb63c44521f7da8b71720#d1a33fe21d5436409e4fb63c44521f7da8b71720"
 dependencies = [
  "itertools 0.14.0",
  "serde",
@@ -2294,17 +2290,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_path_to_error"
-version = "0.1.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
-dependencies = [
- "itoa",
- "serde",
- "serde_core",
-]
-
-[[package]]
 name = "serde_repr"
 version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2435,7 +2420,6 @@ dependencies = [
 [[package]]
 name = "sr-aef"
 version = "0.1.2"
-source = "git+https://github.com/yanone/babelfont-rs?rev=ab4dfc99bd32ff3abd3da19219065f1a1a398bb6#ab4dfc99bd32ff3abd3da19219065f1a1a398bb6"
 dependencies = [
  "fea-rs-ast",
  "fontdrasil",
