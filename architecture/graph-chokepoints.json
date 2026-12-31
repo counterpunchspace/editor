@@ -80,6 +80,7 @@
                 "webapp/js/cloud-adapter.ts::CloudAdapter._applyRemoteUpdate",
                 "webapp/js/cloud-adapter.ts::CloudAdapter._applyUnsentRowToBridge",
                 "webapp/js/cloud-live-session.ts::CloudLiveSession._applyWalRowsAwaitingState",
+                "webapp/js/font-handover.ts::readFontHandover",
                 "webapp/js/window-sync.ts::WindowSync._applyInboundYjsMessages",
                 "webapp/js/window-sync.ts::WindowSync._replayRefusedLinkedPackets"
             ]
