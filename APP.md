@@ -161,6 +161,20 @@ main is gone and blocks itself, offering to become main. When main opens
 another font, its linked windows block until it reloads them; File → New
 closes them.
 
+**Edits only a linked window has.** A linked window of a cloud font keeps
+every edit it sent to main until main says the room has it. If main is gone
+or closes, the linked window puts those edits into the write-ahead log, the
+same rows main would have written, so they are sent when the font is open
+again. “Make this the main window” first commits what is still being typed or
+dragged, asks the other linked windows for theirs, and stores everything
+before it reloads. If storing fails, the window stays as it is and says why.
+A font without a room has no log: the window stores its documents and its
+history in IndexedDB instead (`webapp/js/main-takeover.ts`). After the reload
+the font opens from them with its unsaved changes and its undo history, also
+if it was never saved or its file is gone (`webapp/js/font-handover.ts`). The
+record is deleted once the font is open. A cloud font starts with an empty
+undo history, as after any reload of main.
+
 Edits that are not on a peer’s WebSocket subset still arrive: core publishes
 `glyphRevisions`, then every instance HTTP-catches-up the glyph live vector
 until `sync.revision` matches, and main relays that to linked windows.
