@@ -37,6 +37,7 @@ import {
     type FontDiffApplyBridge
 } from './font-diff/font-diff-apply';
 import type { FontDiff } from './font-diff/font-diff-model';
+import { showNotice } from './font-windows/dialogs';
 import { StagedFontWorkspace } from './font-diff/staged-font-workspace';
 import {
     closeRustDoc,
@@ -911,6 +912,14 @@ function getBinaryFontAnalysisWorkerState(
     };
 }
 
+/** By what `PatchSyncEngine.whyItemStays` answers. */
+const CARD_NOT_UNDONE: Record<string, string> = {
+    'gone': 'Undo didn’t run: these changes are no longer in the history. Nothing was changed.',
+    'undone': 'Undo didn’t run: these changes are undone already.',
+    'changed-since':
+        'Undo didn’t run: you changed the same parts of the font after these changes. Undo your later changes first. Nothing was changed.'
+};
+
 class AIAssistant {
     [key: string]: any;
 
@@ -1402,7 +1411,14 @@ class AIAssistant {
                     const undoResult =
                         appliedHistoryItemId &&
                         pse?.undoHistoryItem?.(appliedHistoryItemId);
-                    if (!undoResult) return;
+                    if (!undoResult) {
+                        const reason = appliedHistoryItemId
+                            ? pse?.whyItemStays(appliedHistoryItemId)
+                            : 'gone';
+                        if (reason) showNotice(CARD_NOT_UNDONE[reason]);
+                        if (reason === 'undone') markUndone();
+                        return;
+                    }
                     const primaryCard = cards[cards.length - 1];
                     if (primaryCard) {
                         this.refreshLiveEditorAfterFontDiffApply(

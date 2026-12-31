@@ -15262,6 +15262,23 @@ export class PatchSyncEngine {
             itemId
         );
     }
+    /**
+     * Why `undoHistoryItem` does nothing, or null when it can run or tells
+     * the user itself (see HistoryReplayProblem).
+     */
+    whyItemStays(itemId: string): 'gone' | 'undone' | 'changed-since' | null {
+        const item = buildHistoryStackItems(this._changeLog, {
+            includeUndone: true
+        }).find(({ id }) => id === itemId);
+        if (!item) return 'gone';
+        if (!item.isActive) return 'undone';
+        const eligibility = this._getReplayEligibility(
+            this._splitListsNearCollaborators(item),
+            'undo'
+        );
+        if (eligibility === 'own-overlap') return 'changed-since';
+        return eligibility === 'not-replayable' ? 'gone' : null;
+    }
     /** Redo the most recently undone history item on the given surface. */
     redo(
         glyphName?: string,

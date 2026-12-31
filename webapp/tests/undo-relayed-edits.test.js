@@ -1424,6 +1424,27 @@ test('an edit after a rename meets what a collaborator changed before it', () =>
     expect(x()).toBe(900);
 });
 
+test('the engine says why an item can’t be undone by its id', () => {
+    const { main } = openThree();
+    const setWidth = (width) =>
+        edit(main, (d) => {
+            d.width = width;
+        });
+    setWidth(510);
+    const [{ historyItemId }] = main.engine.getChangeLog();
+    const why = (id = historyItemId) => main.engine.whyItemStays(id);
+    expect(why()).toBeNull();
+    setWidth(520);
+    use(main);
+    expect(main.engine.undoHistoryItem(historyItemId)).toBeNull();
+    expect(why()).toBe('changed-since');
+    expect(replay(main)).not.toBeNull();
+    expect(why()).toBeNull();
+    expect(main.engine.undoHistoryItem(historyItemId)).not.toBeNull();
+    expect(why()).toBe('undone');
+    expect(why('trimmed')).toBe('gone');
+});
+
 describe('an edit that lost to a collaborator’s', () => {
     const setWidth = (win, width) =>
         edit(win, (d) => {

@@ -25,7 +25,8 @@ describe('Undo on the card of applied Assistant changes', () => {
         engine = {
             canUndo: jest.fn(() => true),
             undo: jest.fn(() => ({})),
-            undoHistoryItem: jest.fn(() => ({}))
+            undoHistoryItem: jest.fn(() => ({})),
+            whyItemStays: jest.fn(() => null)
         };
         window.patchSyncEngine = engine;
         const AIAssistant = require('../js/ai-assistant').default;
@@ -37,6 +38,9 @@ describe('Undo on the card of applied Assistant changes', () => {
     });
     afterEach(() => {
         delete window.patchSyncEngine;
+        document
+            .querySelectorAll('.font-window-notice')
+            .forEach((notice) => notice.remove());
         jest.restoreAllMocks();
     });
 
@@ -52,6 +56,30 @@ describe('Undo on the card of applied Assistant changes', () => {
         expect(engine.undo).not.toHaveBeenCalled();
         return item;
     }
+    const notices = () =>
+        [
+            ...document.querySelectorAll(
+                '.font-window-notice > span:first-child'
+            )
+        ].map(({ textContent }) => textContent);
+
+    test.each([
+        [
+            'changed-since',
+            'Undo didn’t run: you changed the same parts of the font after these changes. Undo your later changes first. Nothing was changed.'
+        ],
+        [
+            'gone',
+            'Undo didn’t run: these changes are no longer in the history. Nothing was changed.'
+        ],
+        ['undone', 'Undo didn’t run: these changes are undone already.']
+    ])('says why nothing was undone: %s', (reason, message) => {
+        engine.undoHistoryItem.mockReturnValue(null);
+        engine.whyItemStays.mockReturnValue(reason);
+        const { undone } = undoCard('mine');
+        expect(notices()).toEqual([message]);
+        expect(undone).toBe(reason === 'undone');
+    });
 
     test('undoes the changes of the card', () => {
         expect(undoCard('mine')).toMatchObject({
@@ -67,10 +95,13 @@ describe('Undo on the card of applied Assistant changes', () => {
             applied: true,
             undone: false
         });
+        // The engine told of it.
+        expect(notices()).toEqual([]);
     });
 
     test('undoes nothing when the changes have no history item', () => {
         expect(undoCard(null)).toMatchObject({ applied: true, undone: false });
         expect(engine.undoHistoryItem).not.toHaveBeenCalled();
+        expect(notices()).toHaveLength(1);
     });
 });
