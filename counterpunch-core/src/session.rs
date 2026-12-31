@@ -46,6 +46,25 @@ struct FontSlot {
     revision: u64,
     #[cfg(feature = "ydoc")]
     cloud_state: Option<crate::ydoc::CloudRoomState>,
+    /// Renames made in this font and in those it was forked from, each with an
+    /// id of its own, so `apply_delta` can bring over the ones a font lacks.
+    #[cfg(feature = "ydoc")]
+    renames: Vec<(u64, Vec<(SmolStr, SmolStr)>)>,
+}
+
+#[cfg(feature = "ydoc")]
+impl FontSlot {
+    fn note_renames(&mut self, renamed: &[(SmolStr, SmolStr)]) {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if renamed.is_empty() {
+            return;
+        }
+        if let Some(state) = self.cloud_state.as_mut() {
+            state.rename_glyph_shards(renamed);
+        }
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.renames.push((id, renamed.to_vec()));
+    }
 }
 
 /// CW-21: Canonical in-place import normalization on a typed `babelfont::Font`
@@ -132,6 +151,8 @@ impl SessionArena {
             revision: 0,
             #[cfg(feature = "ydoc")]
             cloud_state: None,
+            #[cfg(feature = "ydoc")]
+            renames: Vec::new(),
         };
         self.fonts.insert(handle, slot);
         handle
@@ -217,6 +238,7 @@ impl SessionArena {
             options: FontOpenOptions::cloud(read_only),
             revision: 0,
             cloud_state: Some(cloud_state),
+            renames: Vec::new(),
         };
         self.fonts.insert(handle, slot);
         Ok(handle)
@@ -546,6 +568,8 @@ impl SessionArena {
             .ok_or(CoreError::FontNotFound(handle.0))?;
         let automatics = automatics_override.unwrap_or(slot.options.automatics);
         let (live_cont, clone_layer) = slot.layer.fork_isolated();
+        #[cfg(feature = "ydoc")]
+        let renames = slot.renames.clone();
 
         self.fonts.insert(
             handle,
@@ -555,6 +579,8 @@ impl SessionArena {
                 revision: slot.revision,
                 #[cfg(feature = "ydoc")]
                 cloud_state: slot.cloud_state,
+                #[cfg(feature = "ydoc")]
+                renames: slot.renames,
             },
         );
 
@@ -567,6 +593,8 @@ impl SessionArena {
                 revision: 0,
                 #[cfg(feature = "ydoc")]
                 cloud_state: None,
+                #[cfg(feature = "ydoc")]
+                renames,
             },
         );
         Ok(clone_handle)
@@ -595,6 +623,8 @@ impl SessionArena {
             .layer
             .flatten_delta_until(&target_ancestors);
         let report = DirtyReport::from_delta(&source_delta);
+        #[cfg(feature = "ydoc")]
+        let source_renames = self.slot(source_handle)?.renames.clone();
 
         let target = self
             .fonts
@@ -606,6 +636,17 @@ impl SessionArena {
             ));
         }
         target.layer.apply_delta(&source_delta);
+        // CT-39: Glyphs renamed in the fork keep their ids here, too.
+        #[cfg(feature = "ydoc")]
+        for (id, renamed) in source_renames {
+            if target.renames.iter().any(|(known, _)| *known == id) {
+                continue;
+            }
+            if let Some(state) = target.cloud_state.as_mut() {
+                state.rename_glyph_shards(&renamed);
+            }
+            target.renames.push((id, renamed));
+        }
         target.revision = target.revision.wrapping_add(1);
         Ok(report)
     }
@@ -2147,9 +2188,20 @@ impl SessionArena {
         options: &crate::convert::ConvertToCounterpunchOptions,
         inputs: &crate::convert::ConvertToCounterpunchInputs,
     ) -> CoreResult<crate::convert::ConvertToCounterpunchResult> {
-        self.with_layer_mut_atomic(handle, "convert_to_counterpunch", |layer| {
+        let result = self.with_layer_mut_atomic(handle, "convert_to_counterpunch", |layer| {
             crate::convert::convert_to_counterpunch(layer, options, inputs)
-        })
+        })?;
+        // CT-39: Its renames keep the glyphs’ ids, too.
+        #[cfg(feature = "ydoc")]
+        if let Some(slot) = self.fonts.get_mut(&handle) {
+            let renamed: Vec<_> = result
+                .renamed
+                .iter()
+                .map(|(old, new)| (old.into(), new.into()))
+                .collect();
+            slot.note_renames(&renamed);
+        }
+        Ok(result)
     }
 
     /// Add a station (master) with cached-model interpolation, free-drawing
@@ -2298,9 +2350,7 @@ impl SessionArena {
         // CT-39: A renamed glyph keeps its id, so `font-deps` rows that point
         // at it stay valid.
         #[cfg(feature = "ydoc")]
-        if let Some(state) = slot.cloud_state.as_mut() {
-            state.rename_glyph_shards(&renamed);
-        }
+        slot.note_renames(&renamed);
         Ok(renamed)
     }
 
@@ -4358,12 +4408,32 @@ mod cloud_pull_merge_tests {
             state.shard_id_for_glyph(name)
         };
         let (a, c) = (shard(&arena, "A"), shard(&arena, "C"));
+        let (shard_a, shard_c) = (a.clone(), c.clone());
 
         // `A` and `C` swap names, then `C` (once `A`) gets a new one.
         let pair = |old: &str, new: &str| (old.to_string(), new.to_string());
         arena.rename_glyphs(h, &[pair("A", "C"), pair("C", "A")]).unwrap();
         arena.rename_glyphs(h, &[pair("C", "D")]).unwrap();
         assert_eq!((shard(&arena, "D"), shard(&arena, "A"), shard(&arena, "C")), (a, c, None));
+
+        // The same made in a clone, and brought back twice.
+        let clone = arena.copy_font(h, None).unwrap();
+        arena.rename_glyphs(clone, &[pair("A", "D"), pair("D", "A")]).unwrap();
+        arena.rename_glyphs(clone, &[pair("B", "E")]).unwrap();
+        let b = shard(&arena, "B");
+        for _ in 0..2 {
+            arena.apply_delta(h, clone).unwrap();
+            let now = (shard(&arena, "A"), shard(&arena, "D"), shard(&arena, "E"));
+            assert_eq!(now, (shard_a.clone(), shard_c.clone(), b.clone()));
+        }
+        arena.rename_glyphs(h, &[pair("A", "D"), pair("D", "A"), pair("E", "B")]).unwrap();
+        let inputs = crate::convert::ConvertToCounterpunchInputs {
+            extra_renames: [pair("B", "F")].into(),
+            ..Default::default()
+        };
+        arena.convert_to_counterpunch(h, &Default::default(), &inputs).unwrap();
+        assert_eq!(shard(&arena, "F"), b);
+        arena.rename_glyphs(h, &[pair("F", "B")]).unwrap();
 
         let updates = arena.export_cloud_push_updates(h).unwrap();
         assert!(!updates.iter().any(|(id, _)| id == "font-deps"));
