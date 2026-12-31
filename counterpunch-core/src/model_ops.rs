@@ -1010,9 +1010,18 @@ pub fn transform_path(path: &mut Path, affine: [f64; 6]) {
     }
 }
 
+/// `affine`, which is about the origin the drawing shows, for the coordinates
+/// the drawing stores: those leave its `offset` out.
+pub fn affine_for_stored(drawing: &Layer, affine: [f64; 6]) -> [f64; 6] {
+    let offset = crate::metrics::drawing_offset(drawing);
+    let [xx, xy, yx, yy, dx, dy] = affine;
+    [xx, xy, yx, yy, dx + (xx - 1.0) * offset, dy + xy * offset]
+}
+
 /// Apply a 2D affine matrix `[xx, xy, yx, yy, dx, dy]` to all paths, components,
 /// and anchors of `drawing`.
 pub fn transform_drawing(drawing: &mut Layer, affine: [f64; 6]) {
+    let affine = affine_for_stored(drawing, affine);
     let aff = kurbo::Affine::new(affine);
     for shape in &mut drawing.shapes {
         match shape {
@@ -1182,6 +1191,8 @@ pub fn reinterpolate_drawing_in_layer(
             d_mut.width = interpolated.width;
             d_mut.shapes = interpolated.shapes;
             d_mut.anchors = interpolated.anchors;
+            // The outlines come with the offsets of their siblings applied.
+            d_mut.offset = interpolated.offset;
         }
     }
     Ok(())
@@ -1249,5 +1260,110 @@ mod reverse_tests {
                 }
             }
         }
+    }
+}
+
+/// Commands work in the coordinates the drawing shows, not in those it stores.
+#[cfg(test)]
+mod drawing_offset_tests {
+    use crate::metrics::bake_drawing_offsets_in_font;
+    use crate::{CoreResult, FontHandle, FontOpenOptions, SessionArena};
+
+    /// Glyph “A” in three stations; each drawing shows the same outline either way.
+    fn font(offsets: [f64; 3]) -> babelfont::Font {
+        let stations = ["M1", "M2", "M3"];
+        let layers: Vec<_> = stations
+            .iter()
+            .zip(offsets)
+            .enumerate()
+            .map(|(i, (id, offset))| {
+                let x = i as f64 * 10.0 - offset;
+                serde_json::json!({
+                    "id": id, "width": 500, "offset": offset,
+                    "master": { "type": "DefaultForMaster", "master": id },
+                    "shapes": [{ "id": format!("p{id}"), "closed": true, "nodes": [
+                        { "x": x + 100.0, "y": 0, "nodetype": "Line" },
+                        { "x": x + 300.0, "y": 0, "nodetype": "Line" },
+                        { "x": x + 200.0, "y": 400, "nodetype": "Line" }
+                    ] }, { "id": format!("q{id}"), "closed": true, "nodes": [
+                        { "x": x + 150.0, "y": -50, "nodetype": "Line" },
+                        { "x": x + 250.0, "y": -50, "nodetype": "Line" },
+                        { "x": x + 250.0, "y": 50, "nodetype": "Line" },
+                        { "x": x + 150.0, "y": 50, "nodetype": "Line" }
+                    ] }],
+                    "anchors": [{ "id": format!("a{id}"), "name": "top", "x": x + 200.0, "y": 400 }]
+                })
+            })
+            .collect();
+        let masters: Vec<_> = stations
+            .iter()
+            .zip([100, 400, 900])
+            .map(|(id, weight)| {
+                serde_json::json!({
+                    "id": id, "name": { "dflt": id }, "location": { "wght": weight },
+                    "metrics": {}, "kerning": {}, "guides": []
+                })
+            })
+            .collect();
+        let mut font = babelfont::Font::new();
+        font.axes = serde_json::from_value(serde_json::json!([
+            { "name": { "dflt": "Weight" }, "tag": "wght", "id": "w", "min": 100, "default": 100, "max": 900 }
+        ]))
+        .unwrap();
+        font.masters = serde_json::from_value(masters.into()).unwrap();
+        let mut glyph = babelfont::Glyph::new("A");
+        glyph.layers = serde_json::from_value(layers.into()).unwrap();
+        font.glyphs.push(glyph);
+        font
+    }
+
+    /// The drawing of station M2 as it shows after `run`.
+    fn shown(
+        offsets: [f64; 3],
+        run: impl Fn(&mut SessionArena, FontHandle) -> CoreResult<()>,
+    ) -> Vec<(i64, i64)> {
+        let mut arena = SessionArena::new();
+        let handle = arena.open_font(font(offsets), FontOpenOptions::speculative_clone(false));
+        run(&mut arena, handle).unwrap();
+        let mut font = arena.materialize_font(handle, None).unwrap();
+        bake_drawing_offsets_in_font(&mut font);
+        let drawing = &font.glyphs.get("A").unwrap().layers[1];
+        let nodes = drawing
+            .shapes
+            .iter()
+            .filter_map(babelfont::Shape::as_path)
+            .flat_map(|path| path.nodes.iter().map(|node| (node.x, node.y)));
+        nodes
+            .chain(drawing.anchors.iter().map(|anchor| (anchor.x, anchor.y)))
+            .map(|(x, y)| ((x * 1e3).round() as i64, (y * 1e3).round() as i64))
+            .collect()
+    }
+
+    fn assert_same_with_offset(run: impl Fn(&mut SessionArena, FontHandle) -> CoreResult<()>) {
+        assert_eq!(shown([20.0, 37.0, -5.0], &run), shown([0.0; 3], &run));
+    }
+
+    const SKEWED: [f64; 6] = [-1.5, 0.25, 0.5, 2.0, 30.0, -7.0];
+
+    #[test]
+    fn a_transformed_drawing() {
+        assert_same_with_offset(|arena, font| arena.transform_drawing(font, "A", "M2", SKEWED));
+    }
+
+    #[test]
+    fn a_transformed_path() {
+        assert_same_with_offset(|arena, font| arena.transform_path(font, "A", "M2", 0, SKEWED));
+    }
+
+    #[test]
+    fn a_reinterpolated_drawing() {
+        assert_same_with_offset(|arena, font| arena.reinterpolate_drawing(font, "A", "M2"));
+    }
+
+    #[test]
+    fn joined_paths() {
+        assert_same_with_offset(|arena, font| {
+            arena.apply_drawing_boolean(font, "A", "M2", "union", None).map(|_| ())
+        });
     }
 }

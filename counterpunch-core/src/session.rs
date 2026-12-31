@@ -3501,6 +3501,7 @@ impl SessionArena {
             drawing_id,
             true,
             |drawing| {
+                let affine = crate::model_ops::affine_for_stored(drawing, affine);
                 let path = Self::find_path_mut(drawing, shape_index)?;
                 crate::model_ops::transform_path(path, affine);
                 Ok(())
