@@ -1298,6 +1298,33 @@ describe('a glyph’s part of a step waits in main while a collaborator edits th
         expectRefused(all.main, 'redo');
     });
 
+    test('undo waits for the other part when the first one lost', () => {
+        const { main, linked, other } = openThree(100, 900);
+        edit(main, (d) => {
+            d.anchors[0].x = 7;
+        });
+        const mine = main.out.splice(0);
+        receive(linked, mine, FROM_MAIN);
+        receive(other, mine);
+        edit(other, (d) => {
+            d.width = 777;
+        });
+        deliver(other, main);
+        setBoth(linked, 600);
+        const packets = linked.out.splice(0);
+        packets.sort((a) => (a.documentId === 'glyph:id-A' ? -1 : 1));
+        receive(main, packets.slice(0, 1), FROM_LINKED);
+        expect(widths(main)).toEqual([777, 500]);
+        expectRefused(main);
+        receive(main, packets.slice(1), FROM_LINKED);
+        expect(widths(main)).toEqual([777, 600]);
+        expect(replay(main)).not.toBeNull();
+        expect(widths(main)).toEqual([777, 500]);
+        expect(stored(main).anchors[0].x).toBe(7);
+        expect(replay(main)).not.toBeNull();
+        expect(stored(main).anchors[0].x).toBe(100);
+    });
+
     test('undo keeps it, when an undo and its redo both wait', () => {
         const all = openThree(100, 900);
         setBoth(all.linked, 600);

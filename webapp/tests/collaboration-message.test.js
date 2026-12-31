@@ -423,12 +423,14 @@ describe('replay values for linked windows', () => {
             { localSequence: 1, source: 'change-bridge', windowId: 'w1' }
         );
         expect(wire.changes[0].replayOldValue).toBeUndefined();
-        const full = withFullReplayValues(wire, entries);
+        const full = withFullReplayValues(wire, entries, 2);
+        expect(full.stepDocuments).toBe(2);
         expect(full.changes[0].replayOldValue).toEqual({ alignment: -1 });
         expect(full.changes[0].replayNewValue).toEqual({ alignment: 1 });
         expect(full.changes[1].replayOldValue).toBe(210);
         // Back to the wire form for the room, same identity.
         const back = toWireReplayValues(full);
+        expect(back).not.toHaveProperty('stepDocuments');
         expect(back.changes[0].replayOldValue).toBeUndefined();
         expect(back.changes[1].replayNewValue).toBe(214);
         expect(back.messageId ?? back.transactionId).toBe(
