@@ -6325,13 +6325,21 @@ fn feature_diagnostics_to_error_string(
     )
 }
 
+/// What the user reads. The canvas reads feature errors in their `Debug` form.
+fn compile_error_text(err: &BabelfontError) -> String {
+    match err {
+        BabelfontError::FeatureParsing(_) | BabelfontError::General(_) => format!("{err:?}"),
+        _ => err.to_string(),
+    }
+}
+
 fn feature_debug_error_from_babelfont_error(
     prefix: &str,
     err: &BabelfontError,
     fea: &str,
     context: &str,
 ) -> JsValue {
-    let error_text = format!("{:?}", err);
+    let error_text = compile_error_text(err);
     let error_text = truncate_utf8(&error_text, 4000);
     if error_text.contains("FeatureParsing(") {
         let debug_context = extract_feature_error_span(&error_text)

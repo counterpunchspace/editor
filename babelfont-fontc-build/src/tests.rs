@@ -27319,3 +27319,14 @@ fn the_vfj_example_opens_without_its_stickers() {
     assert!(font.glyphs.get("A").unwrap().layers[0].paths().count() > 0);
     counterpunch_core::compile::compile_materialized_font(font, &Default::default()).unwrap();
 }
+
+#[test]
+fn compile_errors_reach_the_user_as_sentences() {
+    let cycle = BabelfontError::ComponentCycle("A uses B, B uses A".into());
+    assert_eq!(
+        compile_error_text(&cycle),
+        "Components lead back to their own glyph: A uses B, B uses A"
+    );
+    let features = BabelfontError::FeatureParsing(vec![]);
+    assert_eq!(compile_error_text(&features), "FeatureParsing([])");
+}
