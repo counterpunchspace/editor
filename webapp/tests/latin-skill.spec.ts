@@ -166,7 +166,7 @@ test('arabic add glyphs can stay empty or copy composition outlines', async ({
             !message.location().url.includes('/api/plugins/catalog') &&
             !message.text().includes('/api/plugins/catalog')
         ) {
-            errors.push(message.text());
+            errors.push(`${message.text()} (${message.location().url})`);
         }
     });
     await page.goto('/?test=true');
@@ -629,7 +629,7 @@ test('placeholder outlines follow harfbuzz pieces and stay out of the font', asy
             !message.location().url.includes('/api/plugins/catalog') &&
             !message.text().includes('/api/plugins/catalog')
         ) {
-            errors.push(message.text());
+            errors.push(`${message.text()} (${message.location().url})`);
         }
     });
     await page.goto('/?test=true');
