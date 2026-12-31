@@ -208,6 +208,34 @@ const withStroke = (c) => {
     select(c, { nodes: points(PENNED, 0) });
     c.editor.setSelectedPathsStroke({ strokeWidth: 20, strokeHeight: 20 });
 };
+const cutCorner = (c) => {
+    c.editor.selectedPenPointIds = new Set([penPointIds(c)[1]]);
+    return c.editor.setSelectedPenPointCornerCut(true);
+};
+/** The outer edge of the pen path’s corner. */
+const penCorner = (c) => {
+    let corner;
+    c.editor.forEachEvaluatedPenContour(
+        c.editor.getCurrentDrawingDataFromStack().shapes,
+        ({ evalRes }) => {
+            corner = evalRes.handles.find(({ isCorner }) => isCorner);
+        }
+    );
+    const { lx, ly, rx, ry, outerIsLeft } = corner;
+    return outerIsLeft ? [lx, ly] : [rx, ry];
+};
+const PEN_KEYS = { shiftKey: true, metaKey: true };
+const dragPenCorner = (c, options) =>
+    c.drag(penCorner(c), [12, -9], {
+        ...PEN_KEYS,
+        hover: () => {},
+        ...options
+    });
+/** The panel’s own control for the selected pen point. */
+const penPanel = (c, find) => {
+    c.editor.selectedPenPointIds = new Set([penPointIds(c)[1]]);
+    return find(c.canvas.createPathPenPropertyCell([PENNED]));
+};
 const paste = (c, fragment) =>
     c.editor.pasteFromParsedClipboard({
         kind: 'selection',
@@ -541,12 +569,68 @@ const EDITS = [
         }
     },
     {
-        name: 'cut a pen path’s corner',
+        name: 'cut a pen path’s corner in the panel',
         prepare: withPen,
         writes: ['tail'],
         run: (c) => {
+            const boxes = penPanel(c, (cell) =>
+                cell.querySelectorAll('input[type=checkbox]')
+            );
+            // The first one makes it a pen path.
+            boxes[1].checked = true;
+            boxes[1].dispatchEvent(new Event('change'));
+        }
+    },
+    {
+        name: 'cut a pen path’s corner by double-clicking it',
+        prepare: withPen,
+        writes: ['tail'],
+        run: async (c) => {
+            const [x, y] = penCorner(c);
+            await c.drag([x, y], [0, 0], {
+                ...PEN_KEYS,
+                detail: 2,
+                hover: () => {}
+            });
+        }
+    },
+    {
+        name: 'take a pen path’s corner cut back',
+        prepare: async (c) => {
+            await withPen(c);
+            await cutCorner(c);
+        },
+        writes: ['tail'],
+        run: (c) => {
             c.editor.selectedPenPointIds = new Set([penPointIds(c)[1]]);
-            return c.editor.setSelectedPenPointCornerCut(true);
+            return c.editor.setSelectedPenPointCornerCut(false);
+        }
+    },
+    {
+        name: 'drag a pen path’s corner cut',
+        prepare: async (c) => {
+            await withPen(c);
+            await cutCorner(c);
+        },
+        writes: ['tail'],
+        run: dragPenCorner
+    },
+    {
+        name: 'drag a pen path’s corner',
+        prepare: withPen,
+        writes: ['tail'],
+        run: dragPenCorner
+    },
+    {
+        name: 'type a pen path’s tension in the panel',
+        prepare: withPen,
+        writes: ['tail'],
+        run: (c) => {
+            const field = penPanel(c, (cell) =>
+                cell.querySelector('[data-property-field=pen-tension-out]')
+            );
+            field.value = '1.4';
+            field.dispatchEvent(new Event('change'));
         }
     },
     {

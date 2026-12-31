@@ -23,8 +23,6 @@ const JOINED_NODE =
     'the joined node has the id of one and the data of the other';
 const MOVED_NODE =
     'a node that goes to another contour loses the data someone else gave it meanwhile';
-const NOT_STORED =
-    'the corner cut is only in this window’s font data: not in the documents, for no collaborator, not undoable';
 const WRONG_TODAY = {
     'connect two open paths': {
         alone: JOINED,
@@ -39,10 +37,6 @@ const WRONG_TODAY = {
     'split an open path': { atOnce: MOVED_NODE },
     'slide a smooth point along its curve': {
         alone: 'the point and its handles are made anew, without their data (pen points, other apps’ data)'
-    },
-    'cut a pen path’s corner': {
-        alone: NOT_STORED,
-        unseen: NOT_STORED
     },
     'scale the selection': {
         during: 'with a component selected, any remote edit stops the scaling where it was'

@@ -20701,6 +20701,7 @@ export class OutlineEditor {
         return byContour;
     }
     async setSelectedPenPointCornerCut(enabled: boolean): Promise<void> {
+        this.settlePendingKeyboardPreviewBeforeAction('pen-edit');
         const edit = this.beginCanvasEdit();
         if (!edit) return;
         if (!this.checkOutlineWriteAllowed('Toggle corner cut', edit)) return;
@@ -20732,9 +20733,10 @@ export class OutlineEditor {
         }
         if (!changed) return;
 
-        this.glyphCanvas.render();
-        await this.saveDrawingData('edit-pen-corner-cut');
-        this.glyphCanvas.updatePropertyPanel();
+        await this.commitPenMutation(
+            'Toggle corner cut',
+            'edit-pen-corner-cut'
+        );
     }
     async setSelectedPenPointTension(
         side: 'in' | 'out',
