@@ -1818,8 +1818,13 @@ function markFontDirty(): void {
     }
 }
 
-function bridgeHasRecording(bridge: unknown): boolean {
-    return !!bridge && typeof (bridge as any).recordChange === 'function';
+function bridgeHasRecording<T extends object>(
+    bridge: T | null
+): bridge is T & Pick<PatchSyncEngine, 'recordChange'> {
+    return (
+        typeof (bridge as Partial<PatchSyncEngine> | null)?.recordChange ===
+        'function'
+    );
 }
 
 function pluginSettingsBag(
@@ -2020,7 +2025,7 @@ function recordPathChangeAndMarkDirty(
     const bridge = getPatchSyncEngine();
     if (bridgeHasRecording(bridge) && path.length > 0) {
         const last = path[path.length - 1];
-        (bridge as any).recordChange(path.slice(0, -1), last, oldVal, newVal);
+        bridge.recordChange(path.slice(0, -1), last, oldVal, newVal);
         return;
     }
     markFontDirty();
@@ -2216,14 +2221,14 @@ function recordDrawingShapesGeometryChange(
 function recomputeMetricsKeysForModelDrawing(
     drawing: Drawing | null | undefined
 ): void {
-    const bridge = getPatchSyncEngine() as any;
+    const bridge = getPatchSyncEngine();
     if (
         !drawing ||
         drawing.is_background ||
         suppressMetricsKeyRecomputeDepth > 0 ||
         isGlobalModelRecordingSuppressed() ||
-        bridge?._suppressRecording ||
-        bridge?._isSyncing
+        bridge?.['_suppressRecording'] ||
+        bridge?.['_isSyncing']
     )
         return;
     const glyph = drawing.parent();
@@ -2261,11 +2266,8 @@ function recordMutationAndMarkDirty(
     if (isModelRecordingSuppressed(owner)) return;
     const bridge = getPatchSyncEngine();
     const method = kind === 'add' ? 'recordAdd' : 'recordRemove';
-    if (bridge && typeof (bridge as any)[method] === 'function') {
-        (bridge as any)[method](
-            path,
-            alreadyCloned ? value : cloneForHistory(value)
-        );
+    if (typeof bridge?.[method] === 'function') {
+        bridge[method](path, alreadyCloned ? value : cloneForHistory(value));
         return;
     }
     markFontDirty();
@@ -2470,8 +2472,8 @@ function setFormatSpecificKey(
         if (!isModelTrackChangesEnabled(modelObj)) return;
         try {
             const bridge = getPatchSyncEngine();
-            if (bridge && typeof (bridge as any).recordRemove === 'function') {
-                (bridge as any).recordRemove(
+            if (typeof bridge?.recordRemove === 'function') {
+                bridge.recordRemove(
                     [...modelObj.getPath(), 'format_specific', key],
                     oldValue
                 );
@@ -13270,14 +13272,17 @@ export class Font extends ModelBase {
         return this.rebuildAutomaticComposites(changedGlyphNames, options);
     }
     private _runKerningRecompose(
-        withDiff: () => { mutated: string[]; diffs: unknown } | null,
+        withDiff: () => {
+            mutated: string[];
+            diffs: RustCascadeLayerDiff[];
+        } | null,
         direct: () => string[] | null
     ): Set<string> {
         if (this._docHandle <= 0) return new Set();
         if (!canUseDirectRustCascade(this)) {
             const res = withDiff();
             if (!res) return new Set();
-            this._recordRustCascadeDiffs(res.diffs as any);
+            this._recordRustCascadeDiffs(res.diffs);
             this._invalidateLayoutCachesForGlyphs(res.mutated);
             return new Set(res.mutated);
         }

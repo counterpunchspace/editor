@@ -314,6 +314,7 @@ export function writeFontDepsYMap(
     replaceScalarMap(revisionMap, index.sourceRevision);
 }
 
+/** Write one glyph’s row; an unchanged row writes nothing, so sends nothing. */
 export function patchSourceEdges(
     depsMap: Y.Map<unknown>,
     sourceId: string,
@@ -324,12 +325,13 @@ export function patchSourceEdges(
     const revisionMap = ensureChildMap(depsMap, 'sourceRevision');
     const keys = Object.keys(nextEdges);
     if (!keys.length) {
-        edgesMap.delete(sourceId);
+        if (edgesMap.has(sourceId)) edgesMap.delete(sourceId);
     } else {
         const sourceMap = ensureChildMap(edgesMap, sourceId);
         replaceScalarMap(sourceMap, nextEdges);
     }
-    revisionMap.set(sourceId, revision);
+    if (revisionMap.get(sourceId) !== revision)
+        revisionMap.set(sourceId, revision);
 }
 
 export function readFontDepsIndex(depsMap: Y.Map<unknown>): FontDepsIndex {

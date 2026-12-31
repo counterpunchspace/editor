@@ -9755,6 +9755,15 @@ class GlyphCanvas {
             }, 0);
         });
     }
+    /** A held arrow key in a field is one history item and one cloud send. */
+    private runArrowFieldStep(field: string, step: () => void): void {
+        const engine = window.patchSyncEngine;
+        if (!engine?.runInEditBurst) return step();
+        engine.runInEditBurst(
+            `arrow-field:${field}:${this.outlineEditor.selectedDrawingId ?? ''}`,
+            step
+        );
+    }
     private createPropertyPanelFieldGrid(): {
         content: HTMLDivElement;
         fieldsRow: HTMLDivElement;
@@ -10014,7 +10023,9 @@ class GlyphCanvas {
                                 (base + (e.key === 'ArrowUp' ? step : -step)) *
                                     100
                             ) / 100;
-                        commitValue(String(next));
+                        this.runArrowFieldStep(field, () =>
+                            commitValue(String(next))
+                        );
                     }
                 });
                 input.addEventListener('change', () => {
@@ -10657,7 +10668,7 @@ class GlyphCanvas {
                     if (max !== null) next = Math.min(max, next);
                     inp.value = String(next);
                     committedText = inp.value;
-                    onCommit(next);
+                    this.runArrowFieldStep(field, () => onCommit(next));
                 }
             });
             inp.addEventListener('blur', commit);

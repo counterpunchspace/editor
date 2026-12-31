@@ -77,6 +77,29 @@ describe('PM-21 number fields of the stroke cells', () => {
         expect(write.mock.calls).toEqual([[{ width: 41 }]]);
     });
 
+    test('a held arrow key is one edit burst (PM-26)', () => {
+        const engine = window.patchSyncEngine;
+        const bursts = [];
+        window.patchSyncEngine = {
+            runInEditBurst: (key, step) => {
+                bursts.push(key);
+                return step();
+            }
+        };
+        canvas.outlineEditor.selectedDrawingId = 'm1';
+        try {
+            show(canvas.createPenPointPropertyCell([penPoint()], 40));
+            const input = field('pen-point-width');
+            press(input, 'ArrowUp');
+            press(input, 'ArrowUp');
+        } finally {
+            window.patchSyncEngine = engine;
+        }
+        expect(write.mock.calls).toEqual([[{ width: 41 }], [{ width: 42 }]]);
+        expect(bursts).toHaveLength(2);
+        expect(new Set(bursts).size).toBe(1);
+    });
+
     test('Escape writes nothing', () => {
         show(canvas.createPenPointPropertyCell([penPoint()], 40));
         const input = field('pen-point-width');

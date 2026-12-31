@@ -3642,6 +3642,27 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         );
         if (touchesFeatures) window.fontInfoManager?.refreshFeatureCode?.();
     });
+    // A glyph that uses a moved name as a component looks different, though no
+    // entry names it. Runs once the model is rebuilt; the overview then waits
+    // for the worker itself.
+    const movedGlyphNames = new Set<string>();
+    bridge.onCommittedChange((_entries, context) => {
+        if (!context.movedGlyphNames?.length) return;
+        if (!movedGlyphNames.size) {
+            queueMicrotask(() => {
+                const names = [...movedGlyphNames];
+                movedGlyphNames.clear();
+                if (window.patchSyncEngine !== bridge) return;
+                void refreshGlyphOverviewFromGlyphNames(names, {
+                    fallbackToFullRender: false,
+                    skipComponentDependentExpansion:
+                        window.glyphOverviewInstance?.isOverviewHidden?.() ===
+                        true
+                }).catch(logRefreshFailure);
+            });
+        }
+        for (const name of context.movedGlyphNames) movedGlyphNames.add(name);
+    });
     let latestWorkerForward: Promise<void> = Promise.resolve();
     let lastSharedUiBatchId: string | null = null;
     let lastSharedUiBatchSkipped = false;
@@ -3882,10 +3903,14 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         ) {
             return;
         }
-        if (event.kind === 'glyph') {
+        // Font-core and layout documents name glyphs that came, went or were
+        // renamed: those that use them look different.
+        if (event.kind === 'glyph' || !event.firstTimeHydration) {
             for (const name of event.affectedGlyphNames) {
                 if (name) pendingCatchUp.overviewGlyphNames.add(name);
             }
+        }
+        if (event.kind === 'glyph') {
             const glyphName = bridge.glyphNameForId?.(
                 event.documentId.slice('glyph:'.length)
             );

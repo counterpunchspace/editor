@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import ts from 'typescript';
 
 const ROOT = join(process.cwd(), 'js');
 const EXPECTED_EXPLICIT_ANY = 653;
@@ -26,19 +27,31 @@ function walk(dir) {
 
 walk(ROOT);
 
-const explicitAnyRegex = /\bany\b|as\s+any\b/g;
-const explicitUnknownRegex = /\bunknown\b/g;
+/** Count the types `any` and `unknown`; the words in comments are no types. */
+function countKeywords(filePath) {
+    const counts = { any: 0, unknown: 0 };
+    const visit = (node) => {
+        if (node.kind === ts.SyntaxKind.AnyKeyword) counts.any += 1;
+        if (node.kind === ts.SyntaxKind.UnknownKeyword) counts.unknown += 1;
+        ts.forEachChild(node, visit);
+    };
+    visit(
+        ts.createSourceFile(
+            filePath,
+            readFileSync(filePath, 'utf8'),
+            ts.ScriptTarget.Latest
+        )
+    );
+    return counts;
+}
+
 let anyTotal = 0;
 let unknownTotal = 0;
 let babelfontModelAnyCount = 0;
 let babelfontModelUnknownCount = 0;
 
 for (const filePath of tsFilePaths) {
-    const source = readFileSync(filePath, 'utf8');
-    const matches = source.match(explicitAnyRegex);
-    const unknownMatches = source.match(explicitUnknownRegex);
-    const anyCount = matches ? matches.length : 0;
-    const unknownCount = unknownMatches ? unknownMatches.length : 0;
+    const { any: anyCount, unknown: unknownCount } = countKeywords(filePath);
     anyTotal += anyCount;
     unknownTotal += unknownCount;
 

@@ -19647,6 +19647,8 @@ export class OutlineEditor {
         const cancelGen = this._penDragCancelGeneration;
         const startedFont = fontManager.currentFont;
         const startedBridge = window.patchSyncEngine;
+        const inBurst =
+            startedBridge?.bindEditBurst?.() ?? ((begin) => begin());
         const startedGlyph = this.currentGlyphName;
         const startedAuthoringGlyph = this.getAuthoringGlyphName(startedGlyph);
         const startedDrawingId =
@@ -19726,8 +19728,9 @@ export class OutlineEditor {
             const { changedDrawingTargets, workerReplayTargets } =
                 resolveDrawingSyncTargetsFromClosure(closure, sourceTarget, []);
             let committed = false;
-            const { bridge, shouldStart } =
-                this.beginSyncTransactionIfNeeded(label);
+            const { bridge, shouldStart } = inBurst(() =>
+                this.beginSyncTransactionIfNeeded(label)
+            );
             try {
                 this.commitCanvasCopyEdit(
                     label,

@@ -703,6 +703,12 @@ export type CommittedChangeListener = (
         /** True when a catalog sync dropped, aliased, or materialized glyphs in fontRecord.glyphs (PM-304). */
         catalogMutatedGlyphs?: boolean;
         /**
+         * Names that stand for another glyph now, or for none: those a remote
+         * rename, addition or deletion moved. Glyphs that use them as
+         * components look different without a change of their own.
+         */
+        movedGlyphNames?: string[];
+        /**
          * Nothing was written and no packet went anywhere: an edit whose
          * drawings already matched their documents. Listeners refresh
          * compile and caches for the entries' replay targets only.
@@ -1906,6 +1912,8 @@ export class PatchSyncEngine {
     /** Apply-path classification (replaces suppress-flag cluster). */
     private _applyKind: ApplyKind = ApplyKind.Local;
     private _applyKindStack: ApplyKind[] = [];
+    /** Collects `movedGlyphNames` while a remote update is applied. */
+    private _movedGlyphNames: Set<string> | null = null;
     /**
      * Optional callback that receives every Yjs binary update (local and
      * remote) together with the ChangeLogEntry list so the compilation worker
@@ -6173,6 +6181,7 @@ export class PatchSyncEngine {
                 (!isLayoutDoc || layoutModeledBefore);
             if (!canSkipNoOpRebuild) {
                 if (documentId === FONT_CORE_DOCUMENT_ID) {
+                    this._takeStoredNamesInGlyphOrder();
                     this._rehydrateEntireFontJsonFromYDoc({
                         preserveDormantExisting: true
                     });
@@ -9457,6 +9466,7 @@ export class PatchSyncEngine {
             }
         }
         if (droppedNames.length > 0) {
+            for (const name of droppedNames) this._movedGlyphNames?.add(name);
             this._noteGlyphModelRebuilt(droppedNames);
             return true;
         }
@@ -9783,6 +9793,28 @@ export class PatchSyncEngine {
             this._forgetGlyphNameForId(glyphId);
         }
         this._pendingDestroyedGlyphIds.clear();
+    }
+    /**
+     * A packet that renames a glyph can be followed by a catch-up instead of
+     * the packet that names it back. If glyph order now has the name the
+     * glyph’s own document stores, and not the one shown, the stored one is
+     * right.
+     */
+    private _takeStoredNamesInGlyphOrder(): void {
+        const order = new Set(this._readYGlyphOrderNames());
+        for (const [glyphId, shownName] of [...this._glyphNameById]) {
+            if (order.has(shownName)) continue;
+            const storedName = this._readGlyphStoredName(glyphId);
+            if (
+                !storedName ||
+                !order.has(storedName) ||
+                this._glyphIdByName.has(storedName)
+            )
+                continue;
+            this._deleteGlyphNameIfOwned(shownName, glyphId);
+            this._glyphIdByName.set(storedName, glyphId);
+            this._glyphNameById.set(glyphId, storedName);
+        }
     }
     private _syncGlyphNameIndexToOrder(options?: {
         pairSingleRename?: boolean;
@@ -11175,7 +11207,7 @@ export class PatchSyncEngine {
      * gets the burst once, merged, after the gesture pauses. Local consumers
      * (worker, UI, linked windows) still see every tick at once. Work that
      * `fn` awaits afterwards is not part of the burst, so an unrelated edit
-     * made meanwhile never joins it.
+     * made meanwhile never joins it (`bindEditBurst` lets one commit join).
      *
      * `shareHistory: false` keeps the commits' own history items and holds
      * only the cloud send.
@@ -11185,7 +11217,24 @@ export class PatchSyncEngine {
         fn: () => T,
         options?: { shareHistory?: boolean }
     ): T {
-        const burst = this._editBursts.tick(key, options);
+        return this._insideBurst(this._editBursts.tick(key, options), fn);
+    }
+    /**
+     * For an edit that awaits before it commits: call this in the synchronous
+     * part, and begin the transaction inside the function it returns. That
+     * transaction alone joins the burst that was open at the call.
+     */
+    bindEditBurst(): <T>(begin: () => T) => T {
+        const burst = this._ambientBursts[this._ambientBursts.length - 1];
+        if (!burst) return (begin) => begin();
+        return (begin) =>
+            this._editBursts.get(burst.key) === burst
+                ? this._insideBurst(burst, begin)
+                : this.runInEditBurst(burst.key, begin, {
+                      shareHistory: burst.historyItemId !== null
+                  });
+    }
+    private _insideBurst<T>(burst: EditBurst, fn: () => T): T {
         this._ambientBursts.push(burst);
         try {
             return fn();
@@ -16647,6 +16696,8 @@ export class PatchSyncEngine {
             return this._applyRetiredLayoutUpdate(documentId, parts);
         if (this._isReleasedLayoutRoom(documentId)) return false;
         this._pushApplyKind(ApplyKind.Remote);
+        const movedGlyphNames = new Set<string>();
+        this._movedGlyphNames = movedGlyphNames;
         try {
             this._ensureDoc();
             const describedEntries = remoteEntries?.length
@@ -17173,6 +17224,18 @@ export class PatchSyncEngine {
                 this._trimChangeLogIfNeeded();
             }
             const firstPart = parts[0];
+            this._movedGlyphNames = null;
+            if (
+                remoteGlyphNameBefore &&
+                shownName &&
+                shownName !== remoteGlyphNameBefore
+            )
+                movedGlyphNames.add(remoteGlyphNameBefore).add(shownName);
+            if (movedGlyphNames.size) {
+                recordCollabTrace('glyph-names-moved', movedGlyphNames, {
+                    document: resolvedDocumentId
+                });
+            }
             if (remoteCollaborationMessages?.length) {
                 this._appendCollaborationLogItems(
                     remoteCollaborationMessages.map((message) =>
@@ -17195,6 +17258,9 @@ export class PatchSyncEngine {
                     documentId: resolvedDocumentId,
                     ...(catalogMutatedGlyphs
                         ? { catalogMutatedGlyphs: true }
+                        : undefined),
+                    ...(movedGlyphNames.size
+                        ? { movedGlyphNames: [...movedGlyphNames] }
                         : undefined),
                     ...(options?.fromCollaborator
                         ? { fromCollaborator: true }
@@ -17265,6 +17331,7 @@ export class PatchSyncEngine {
             }
             return didChange;
         } finally {
+            this._movedGlyphNames = null;
             this._popApplyKind();
         }
     }
@@ -18442,6 +18509,22 @@ export class PatchSyncEngine {
                 nextGlyphs.push(glyphSnapshot);
             }
         }
+        // An empty model had nothing drawn yet.
+        if (this._movedGlyphNames && ensureExistingGlyphMaps().byName.size) {
+            const { byName, byId } = ensureExistingGlyphMaps();
+            const namesNow = new Set<string>();
+            for (const { glyphName, glyphId } of reconstructed) {
+                namesNow.add(glyphName);
+                const before = byName.get(glyphName);
+                if (
+                    !before ||
+                    (before.id && glyphId && before !== byId.get(glyphId))
+                )
+                    this._movedGlyphNames.add(glyphName);
+            }
+            for (const name of byName.keys())
+                if (!namesNow.has(name)) this._movedGlyphNames.add(name);
+        }
         if (nextGlyphs.length > 0 || Array.isArray(fontRecord.glyphs)) {
             const glyphsDocHandle = getRustDocHandle(fontRecord.glyphs);
             let reorderedInRust = false;
@@ -18781,6 +18864,7 @@ export class PatchSyncEngine {
                             : undefined;
                     if (!existingGlyph || existingGlyph.id !== materializeId) {
                         this._patchGlyphFromYDoc(materializeName);
+                        this._movedGlyphNames?.add(materializeName);
                         catalogMutatedGlyphs = true;
                     }
                 }
