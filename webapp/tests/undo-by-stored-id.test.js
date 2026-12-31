@@ -18,6 +18,7 @@ const {
     stored,
     use
 } = require('./helpers/structural-edits');
+const { inspectYjsUpdateV1 } = require('../js/rust-yrs');
 const { toWireReplayValues } = require('../js/collaboration-message');
 
 const BLOCKED = 'blocked:collaborator-edit';
@@ -285,6 +286,36 @@ test('kerning, its undo and its redo reach the right station on screen', () => {
         expectKerning(value);
     }
     expect(main.problems).toEqual([]);
+});
+
+test('a commit writes each moved node once, whatever moved', () => {
+    const main = openWindow('main');
+    const drop = stored(main);
+    const other = openWindow('other', main.engine.encodeDocumentSet(), 900);
+    const single = jest.spyOn(main.engine, '_setRoutedYPath');
+    edit(main, (drawing) => {
+        for (const path of drawing.paths)
+            for (const node of path.nodes) {
+                node.x += 7.5;
+                node.y -= 3;
+            }
+        // The last write of a coordinate counts.
+        drawing.paths[0].nodes[0].x += 1;
+    });
+    expect(single).not.toHaveBeenCalled();
+    const moved = stored(main);
+    const before = drop.shapes.flatMap(({ nodes }) => nodes ?? []);
+    const after = moved.shapes.flatMap(({ nodes }) => nodes ?? []);
+    expect(after.map(({ x, y }) => [x, y])).toEqual(
+        before.map(({ x, y }, at) => [x + (at ? 7.5 : 8.5), y - 3])
+    );
+    const { structCount } = inspectYjsUpdateV1(main.out[0].update);
+    // One for each node, and the glyph’s new revision.
+    expect(structCount).toBeLessThanOrEqual(before.length + 2);
+    deliver(main, other);
+    expect(stored(other)).toEqual(moved);
+    expect(replay(main)).not.toBeNull();
+    expect(stored(main)).toEqual(drop);
 });
 
 test('a write that fails half way is taken out again', () => {

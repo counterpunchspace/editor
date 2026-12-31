@@ -21286,6 +21286,14 @@ export class PatchSyncEngine {
                 }
             }
         }
+        const entryOf = new Map(
+            routedOperations.map((operation, index) => [
+                operation,
+                changeLogEntries[index]
+            ])
+        );
+        const itemIdsOf = (operation: TransactionBufferedOperation) =>
+            entryOf.get(operation)?.itemIds;
         let renewedGlyphOrder = false;
         const commitTouchesCatalog =
             revisionByGlyphId.size > 0 &&
@@ -21323,38 +21331,27 @@ export class PatchSyncEngine {
                             : null;
                         for (let opIdx = 0; opIdx < geometryOps.length;) {
                             if (glyphRootMap && glyphIdForDoc) {
-                                const first =
-                                    this._extractGlyphNodePositionSetOp(
-                                        geometryOps[opIdx],
-                                        glyphIdForDoc
-                                    );
-                                if (first) {
-                                    let runEnd = opIdx + 1;
-                                    const pairs: Array<[string, unknown]> = [
-                                        [first.nodeId, first.value]
-                                    ];
-                                    while (runEnd < geometryOps.length) {
-                                        const next =
-                                            this._extractGlyphNodePositionSetOp(
-                                                geometryOps[runEnd],
-                                                glyphIdForDoc
-                                            );
-                                        if (
-                                            !next ||
-                                            next.drawingId !== first.drawingId
+                                const run = this._nodePositionRun(
+                                    geometryOps,
+                                    opIdx,
+                                    glyphRootMap,
+                                    (operation) =>
+                                        this._extractGlyphNodePositionSetOp(
+                                            operation,
+                                            glyphIdForDoc,
+                                            itemIdsOf
                                         )
-                                            break;
-                                        pairs.push([next.nodeId, next.value]);
-                                        runEnd += 1;
-                                    }
-                                    if (pairs.length >= 2) {
+                                );
+                                if (run) {
+                                    const runEnd = run.end;
+                                    if (runEnd - opIdx >= 2) {
                                         let batched = false;
                                         try {
                                             batched =
                                                 setYDrawingNodePositionsBatch(
                                                     glyphRootMap,
-                                                    first.drawingId,
-                                                    pairs
+                                                    run.drawingId,
+                                                    [...run.positions]
                                                 );
                                         } catch {
                                             batched = false;
@@ -22059,8 +22056,11 @@ export class PatchSyncEngine {
     }
     private _extractGlyphNodePositionSetOp(
         operation: TransactionBufferedOperation,
-        expectedGlyphId: string
-    ): { drawingId: string; nodeId: string; value: unknown } | null {
+        expectedGlyphId: string,
+        itemIdsOf: (
+            operation: TransactionBufferedOperation
+        ) => ChangeLogEntry['itemIds']
+    ): NodeMove | null {
         if (
             operation.op !== 'set' ||
             (operation.applyMode && operation.applyMode !== 'default')
@@ -22091,13 +22091,18 @@ export class PatchSyncEngine {
         ) {
             drawingId = String(applyPath[1]);
             nodeId = String(applyPath[3]);
-        } else {
-            return null;
         }
         const value =
             operation.applyNewValue === undefined
                 ? operation.newValue
                 : operation.applyNewValue;
+        if (!drawingId || !nodeId)
+            return this._nodeAxisMove(
+                applyPath,
+                itemIdsOf(operation),
+                value,
+                expectedGlyphId
+            );
         return { drawingId, nodeId, value };
     }
     private _applyBufferedOperation(
@@ -23903,15 +23908,15 @@ export class PatchSyncEngine {
             this._applyGlyphNameRemapsFromEntries(replayEntries, direction);
     }
     /**
-     * The entries from `start` on that only move nodes of one drawing, as the
-     * positions they leave. Written one by one, each of them reads the
-     * drawing’s whole structure to find its node.
+     * The entries, or operations, from `start` on that only move nodes of one
+     * drawing, as the positions they leave. Written one by one, each of them
+     * reads the drawing’s whole structure to find its node.
      */
-    private _nodePositionRun(
-        entries: ChangeLogEntry[],
+    private _nodePositionRun<T>(
+        entries: readonly T[],
         start: number,
         glyphMap: Y.Map<unknown>,
-        moveOf: (entry: ChangeLogEntry) => NodeMove | null
+        moveOf: (entry: T) => NodeMove | null
     ): {
         drawingId: string;
         positions: Map<string, unknown>;
@@ -23946,6 +23951,26 @@ export class PatchSyncEngine {
         }
         return end > start ? { drawingId, positions, end } : null;
     }
+    /** A write of one coordinate of a node that is named by its place. */
+    private _nodeAxisMove(
+        path: EntryPath,
+        itemIds: ChangeLogEntry['itemIds'],
+        value: unknown,
+        expectedGlyphId: string
+    ): NodeMove | null {
+        const axis = path[8];
+        const nodeId = itemIds?.[1];
+        return path.length === 9 &&
+            path[0] === 'glyphs' &&
+            path[4] === 'shapes' &&
+            path[6] === 'nodes' &&
+            (axis === 'x' || axis === 'y') &&
+            nodeId &&
+            Number.isFinite(value) &&
+            this._glyphIdByName.get(String(path[1])) === expectedGlyphId
+            ? { drawingId: String(path[3]), nodeId, axis, value }
+            : null;
+    }
     private _extractHistoryReplayNodePositionSetOp(
         entry: ChangeLogEntry,
         direction: 'undo' | 'redo',
@@ -23977,24 +24002,13 @@ export class PatchSyncEngine {
                 value: replayValue
             };
         }
-        const axis = path[8];
-        const nodeId = entry.itemIds?.[1];
-        if (
-            path.length === 9 &&
-            path[0] === 'glyphs' &&
-            path[4] === 'shapes' &&
-            path[6] === 'nodes' &&
-            (axis === 'x' || axis === 'y') &&
-            nodeId &&
-            Number.isFinite(replayValue) &&
-            this._glyphIdByName.get(String(path[1])) === expectedGlyphId
-        )
-            return {
-                drawingId: String(path[3]),
-                nodeId,
-                axis,
-                value: replayValue
-            };
+        const move = this._nodeAxisMove(
+            path,
+            entry.itemIds,
+            replayValue,
+            expectedGlyphId
+        );
+        if (move) return move;
         if (
             path.length === 4 &&
             path[0] === 'layers' &&
