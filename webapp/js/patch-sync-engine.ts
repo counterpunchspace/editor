@@ -763,6 +763,8 @@ export type HistoryReplayProblem =
           historyAction: string;
           historyItemId: string;
           documentIds?: string[];
+          /** Undo or redo went on to the item after this one. */
+          isPassed?: boolean;
       }
     | {
           kind: 'failed';
@@ -15415,7 +15417,8 @@ export class PatchSyncEngine {
                 kind: 'blocked',
                 reason: 'collaborator-edit',
                 historyAction,
-                historyItemId
+                historyItemId,
+                isPassed: !isAll
             });
         }
     }

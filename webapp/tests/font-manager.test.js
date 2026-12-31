@@ -7082,6 +7082,22 @@ describe('FontManager refused undo or redo notice', () => {
         );
     });
 
+    test.each(['undo', 'redo'])(
+        '%s that passed by a lost edit does not say it was skipped',
+        (historyAction) => {
+            fontManager.showHistoryReplayBlockedNotice({
+                reason: 'collaborator-edit',
+                historyAction,
+                isPassed: true
+            });
+            const [, { title }] =
+                window.cloudPlugin.setAssetNotice.mock.calls[0];
+            expect(title).toBe(
+                `${historyAction === 'undo' ? 'Undo' : 'Redo'} passed over an edit of yours: a collaborator’s change had already replaced it.`
+            );
+        }
+    );
+
     test('a cancelled edit of which a part stays says so', () => {
         fontManager.showHistoryReplayBlockedNotice({
             reason: 'edit-partly-kept',

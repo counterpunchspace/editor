@@ -1783,7 +1783,8 @@ export function selectHistoryTarget<T extends HistoryTargetCandidate>(
 /**
  * History item ids that belong to the current surface’s undo/redo stack.
  * Includes undone items that are still redoable so they stay bright in
- * History; redo branches discarded by a newer edit are unreachable.
+ * History; redo branches discarded by a newer edit are unreachable, and so are
+ * lost items.
  */
 export function getUndoReachabilityForContext(
     entries: ChangeLogEntry[],
@@ -1804,12 +1805,16 @@ export function getUndoReachabilityForContext(
                 .filter(
                     (item) =>
                         item.replayable &&
+                        !isLostHistoryItem(item) &&
                         !isDiscardedRedoBranch(item, latestCreated)
                 )
                 .map((item) => item.id)
         ),
         nextUndoHistoryItemId:
-            selectHistoryTarget(surfaceItems, 'undo')?.id ?? null
+            resolveHistoryTargetItem(entries, {
+                ...options,
+                historyAction: 'undo'
+            })?.id ?? null
     };
 }
 

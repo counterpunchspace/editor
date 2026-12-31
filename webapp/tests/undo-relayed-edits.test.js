@@ -20,6 +20,8 @@ const {
     use
 } = require('./helpers/structural-edits');
 
+const { getUndoReachabilityForContext } = require('../js/change-log');
+
 const BLOCKED = 'blocked:collaborator-edit';
 
 beforeEach(() => {
@@ -1480,8 +1482,20 @@ describe('an edit that lost to a collaborator’s', () => {
             .slice(lost)
             .map(({ historyItemId }) => historyItemId);
         expect(stored(main).width).toBe(902);
+        const announced = [];
+        main.engine.onHistoryReplayProblem((problem) =>
+            announced.push(problem)
+        );
 
         use(main);
+        const [{ historyItemId }] = main.engine.getChangeLog();
+        const { reachableHistoryItemIds, nextUndoHistoryItemId } =
+            getUndoReachabilityForContext(main.engine.getChangeLog(), {
+                glyphName: 'A',
+                layerId: 'M1'
+            });
+        expect([...reachableHistoryItemIds]).toEqual([historyItemId]);
+        expect(nextUndoHistoryItemId).toBe(historyItemId);
         expect(main.engine.canUndo('A', 'M1')).toBe(true);
         expect(replay(main)).not.toBeNull();
         expect(anchorX(main)).toBe(100);
@@ -1489,6 +1503,7 @@ describe('an edit that lost to a collaborator’s', () => {
         // The user is told of both, once.
         expect(main.problems).toEqual([BLOCKED, BLOCKED]);
         expect(main.refusedItems).toEqual([...ids].reverse());
+        expect(announced.map(({ isPassed }) => isPassed)).toEqual([true, true]);
         expect(replay(main, 'redo')).not.toBeNull();
         expect(replay(main)).not.toBeNull();
         expect(anchorX(main)).toBe(100);
@@ -1498,6 +1513,7 @@ describe('an edit that lost to a collaborator’s', () => {
         expect(replay(main)).toBeNull();
         expect(replay(main)).toBeNull();
         expect(main.problems).toHaveLength(4);
+        expect(announced.slice(2).some(({ isPassed }) => isPassed)).toBe(false);
     });
 
     test('undone by its id leaves older edits alone', () => {
