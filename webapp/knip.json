@@ -28,8 +28,6 @@
     ],
     "ignoreDependencies": [
         "ace-builds",
-        "diff",
-        "diff2html",
         "harfbuzzjs",
         "jquery",
         "jquery.terminal",

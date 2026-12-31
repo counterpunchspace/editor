@@ -202,7 +202,6 @@ async function injectRecordingLayout(page) {
             .divider,
             .bottom-row,
             #settings-panel,
-            #diff-review-modal,
             #editor-stack-preview-menu-btn,
             #editor-plugins-dropdown-btn,
             .editor-plugins-toggle,

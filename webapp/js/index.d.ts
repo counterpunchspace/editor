@@ -30,8 +30,6 @@ import type { KerningEditorDialog } from './kerning-editor-dialog';
 
 declare global {
     var marked: any;
-    var Diff: any;
-    var Diff2HtmlUI: any;
 
     // Any property augmentation we make to the Window interface
     // should be declared here.

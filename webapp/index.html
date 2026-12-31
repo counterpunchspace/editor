@@ -273,14 +273,6 @@
         <script src="<%= htmlWebpackPlugin.options.vendorUrl('ace-builds', 'src-min-noconflict/theme-tomorrow_night.js') %>"></script>
         <script src="<%= htmlWebpackPlugin.options.vendorUrl('ace-builds', 'src-min-noconflict/ext-static_highlight.js') %>"></script>
 
-        <!-- Diff libraries -->
-        <script src="<%= htmlWebpackPlugin.options.vendorUrl('diff', 'dist/diff.min.js') %>"></script>
-        <link
-            rel="stylesheet"
-            href="<%= htmlWebpackPlugin.options.vendorUrl('diff2html', 'bundles/css/diff2html.min.css') %>"
-        />
-        <script src="<%= htmlWebpackPlugin.options.vendorUrl('diff2html', 'bundles/js/diff2html-ui.min.js') %>"></script>
-
         <!-- Markdown parser -->
         <script src="<%= htmlWebpackPlugin.options.vendorUrl('marked', 'marked.min.js') %>"></script>
         <script>
@@ -1269,37 +1261,6 @@
         </div>
 
         <!-- Webpack will inject bootstrap.js script here -->
-
-        <!-- Diff Review Modal -->
-        <div id="diff-review-modal" class="diff-modal">
-            <div class="diff-modal-content">
-                <div class="diff-modal-header">
-                    <h2>Review Code Changes</h2>
-                    <button class="diff-modal-close" id="diff-modal-close-btn">
-                        ✕
-                    </button>
-                </div>
-                <div class="diff-modal-body">
-                    <div id="diff-container"></div>
-                    <div id="diff-explanation" class="diff-explanation"></div>
-                </div>
-                <div class="diff-modal-footer">
-                    <button class="dialog-button" id="diff-cancel-btn">
-                        Cancel
-                    </button>
-                    <button
-                        class="dialog-button dialog-button-primary"
-                        id="diff-accept-btn"
-                    >
-                        Open in Script Editor
-                        <span
-                            class="keyboard-shortcut ai-button-shortcut"
-                            data-keyboard-shortcut="⌘⏎"
-                        ></span>
-                    </button>
-                </div>
-            </div>
-        </div>
 
         <!-- API Documentation Modal -->
         <div

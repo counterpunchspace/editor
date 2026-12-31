@@ -20,11 +20,6 @@ const VENDOR_LIBRARIES = {
     ],
     // Ace loads modes, themes and extensions on demand from its folder.
     'ace-builds': ['src-min-noconflict/'],
-    'diff': ['dist/diff.min.js'],
-    'diff2html': [
-        'bundles/js/diff2html-ui.min.js',
-        'bundles/css/diff2html.min.css'
-    ],
     'marked': ['marked.min.js']
 };
 
