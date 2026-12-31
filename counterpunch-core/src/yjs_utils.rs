@@ -14,7 +14,7 @@ use yrs::block::{
     BLOCK_ITEM_MOVE_REF_NUMBER, BLOCK_ITEM_STRING_REF_NUMBER, BLOCK_ITEM_TYPE_REF_NUMBER,
     BLOCK_SKIP_REF_NUMBER, HAS_ORIGIN, HAS_PARENT_SUB, HAS_RIGHT_ORIGIN,
 };
-use yrs::encoding::read::{Cursor, Error as ReadError, Read};
+use yrs::encoding::read::{Error as ReadError, Read};
 use yrs::types::{
     TYPE_REFS_ARRAY, TYPE_REFS_DOC, TYPE_REFS_MAP, TYPE_REFS_TEXT, TYPE_REFS_XML_ELEMENT,
     TYPE_REFS_XML_FRAGMENT, TYPE_REFS_XML_HOOK, TYPE_REFS_XML_TEXT,
@@ -29,6 +29,43 @@ pub fn empty_doc_state_v1() -> Vec<u8> {
     let doc = Doc::new();
     let txn = doc.transact();
     txn.encode_state_as_update_v1(&StateVector::default())
+}
+
+/// An encoded v1 update, in this memory or kept outside of it and copied in
+/// piece by piece. Every pass over it takes a decoder of its own.
+pub trait EncodedUpdate {
+    fn decoder(&self) -> DecoderV1<'_>;
+    fn byte_len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.byte_len() == 0
+    }
+}
+
+impl EncodedUpdate for [u8] {
+    fn decoder(&self) -> DecoderV1<'_> {
+        DecoderV1::from(self)
+    }
+    fn byte_len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<const N: usize> EncodedUpdate for [u8; N] {
+    fn decoder(&self) -> DecoderV1<'_> {
+        DecoderV1::from(self.as_slice())
+    }
+    fn byte_len(&self) -> usize {
+        N
+    }
+}
+
+impl EncodedUpdate for Vec<u8> {
+    fn decoder(&self) -> DecoderV1<'_> {
+        DecoderV1::from(self.as_slice())
+    }
+    fn byte_len(&self) -> usize {
+        self.len()
+    }
 }
 
 /// CW-72: Zero-allocation byte-counting Yjs v1 encoder.
@@ -67,9 +104,56 @@ impl yrs::encoding::write::Write for PreSizedEncoderV1 {
     }
 }
 
+/// Bytes of an encoded update handed over at a time.
+const ENCODED_PIECE_BYTES: usize = 64 * 1024;
+
+/// Yjs v1 encoder that hands its bytes to `sink` in pieces, so that a large
+/// update is never held whole.
+struct PieceEncoderV1<F: FnMut(&[u8])> {
+    piece: Vec<u8>,
+    sink: F,
+}
+
+impl<F: FnMut(&[u8])> PieceEncoderV1<F> {
+    fn new(total: usize, sink: F) -> Self {
+        Self {
+            piece: Vec::with_capacity(total.min(ENCODED_PIECE_BYTES)),
+            sink,
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.piece.is_empty() {
+            (self.sink)(&self.piece);
+            self.piece.clear();
+        }
+    }
+}
+
+impl<F: FnMut(&[u8])> yrs::encoding::write::Write for PieceEncoderV1<F> {
+    #[inline]
+    fn write_all(&mut self, mut buf: &[u8]) {
+        while self.piece.len() + buf.len() > ENCODED_PIECE_BYTES {
+            let (fits, rest) = buf.split_at(ENCODED_PIECE_BYTES - self.piece.len());
+            self.piece.extend_from_slice(fits);
+            self.flush();
+            buf = rest;
+        }
+        self.piece.extend_from_slice(buf);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        if self.piece.len() == ENCODED_PIECE_BYTES {
+            self.flush();
+        }
+        self.piece.push(value);
+    }
+}
+
 macro_rules! impl_v1_encoder {
-    ($ty:ty, $to_vec:expr) => {
-        impl yrs::updates::encoder::Encoder for $ty {
+    ($ty:ty, $to_vec:expr $(, $sink:ident)?) => {
+        impl$(<$sink: FnMut(&[u8])>)? yrs::updates::encoder::Encoder for $ty {
             #[inline]
             fn to_vec(self) -> Vec<u8> {
                 ($to_vec)(self)
@@ -133,6 +217,7 @@ macro_rules! impl_v1_encoder {
 
 impl_v1_encoder!(CountingEncoderV1, |_: CountingEncoderV1| Vec::new());
 impl_v1_encoder!(PreSizedEncoderV1, |enc: PreSizedEncoderV1| enc.0);
+impl_v1_encoder!(PieceEncoderV1<F>, |_: PieceEncoderV1<F>| Vec::new(), F);
 
 /// CW-82: Zero-allocation Yjs v1 encoder that counts encoded structs (`write_info` calls).
 struct StructCountEncoderV1(u32);
@@ -204,6 +289,19 @@ pub fn encode_state_as_update_v1_presized<T: ReadTxn>(txn: &T, sv: &StateVector)
     encoder.to_vec()
 }
 
+/// Encode `txn` relative to `sv` in pieces: `start` gets the whole length and
+/// returns what takes the pieces, in order.
+pub fn encode_state_as_update_v1_in_pieces<T: ReadTxn, F: FnMut(&[u8])>(
+    txn: &T,
+    sv: &StateVector,
+    start: impl FnOnce(usize) -> F,
+) {
+    let len = encoded_state_as_update_v1_len(txn, sv);
+    let mut encoder = PieceEncoderV1::new(len, start(len));
+    txn.encode_state_as_update(sv, &mut encoder);
+    encoder.flush();
+}
+
 /// CW-211: Subtract `before` from `after`, returning only deletion ranges present
 /// in `after` that were NOT already present in `before`.
 fn subtract_delete_sets(after: &DeleteSet, before: &DeleteSet) -> DeleteSet {
@@ -250,24 +348,37 @@ fn subtract_delete_sets(after: &DeleteSet, before: &DeleteSet) -> DeleteSet {
 /// (structs created after `before_snap.state_map` + deletions added after
 /// `before_snap.delete_set`) in a single exact-capacity two-pass buffer.
 /// Returns an empty `Vec<u8>` if nothing changed.
-pub fn encode_txn_delta_v1_presized<T: ReadTxn>(
+pub fn encode_txn_delta_v1_presized<T: ReadTxn>(txn: &T, before_snap: &yrs::Snapshot) -> Vec<u8> {
+    let bytes = std::cell::RefCell::new(Vec::new());
+    encode_txn_delta_v1_in_pieces(txn, before_snap, |len| {
+        bytes.borrow_mut().reserve_exact(len);
+        |piece: &[u8]| bytes.borrow_mut().extend_from_slice(piece)
+    });
+    bytes.into_inner()
+}
+
+/// The delta of `encode_txn_delta_v1_presized` in pieces, as
+/// `encode_state_as_update_v1_in_pieces` hands them over. `start` is not
+/// called if nothing changed.
+pub fn encode_txn_delta_v1_in_pieces<T: ReadTxn, F: FnMut(&[u8])>(
     txn: &T,
     before_snap: &yrs::Snapshot,
-) -> Vec<u8> {
-    use yrs::updates::encoder::{Encode, Encoder};
+    start: impl FnOnce(usize) -> F,
+) {
+    use yrs::updates::encoder::Encode;
     let after_snap = txn.snapshot();
     let delta_ds = subtract_delete_sets(&after_snap.delete_set, &before_snap.delete_set);
     if after_snap.state_map == before_snap.state_map && delta_ds.is_empty() {
-        return Vec::new();
+        return;
     }
     let store = txn.store();
     let mut counter = CountingEncoderV1(0);
     store.write_blocks_from(&before_snap.state_map, &mut counter);
     delta_ds.encode(&mut counter);
-    let mut encoder = PreSizedEncoderV1::with_capacity(counter.0);
+    let mut encoder = PieceEncoderV1::new(counter.0, start(counter.0));
     store.write_blocks_from(&before_snap.state_map, &mut encoder);
     delta_ds.encode(&mut encoder);
-    encoder.to_vec()
+    encoder.flush();
 }
 
 /// CW-193: Encode a decoded `yrs::Update` into an exact-capacity `Vec<u8>` using
@@ -486,12 +597,12 @@ fn read_item_parent_header(
 /// `inspect_update_v1` and `extract_root_map_string_values_v1`.
 /// Returns the `DecoderV1` positioned right at the start of the `DeleteSet`.
 fn walk_update_v1_structs<'a>(
-    update: &'a [u8],
+    update: &'a (impl EncodedUpdate + ?Sized),
     context: &str,
     mut on_client: impl FnMut(ClientID),
     mut on_struct: impl FnMut(ClientID, &mut u32, u8, &mut DecoderV1<'a>) -> Result<(), String>,
 ) -> Result<DecoderV1<'a>, String> {
-    let mut decoder = DecoderV1::new(Cursor::new(update));
+    let mut decoder = update.decoder();
     let client_count: u32 = decoder.read_var().map_err(|e| format!("{context}: {e:?}"))?;
     for _ in 0..client_count {
         let count: u32 = decoder.read_var().map_err(|e| format!("{context}: {e:?}"))?;
@@ -511,7 +622,7 @@ fn walk_update_v1_structs<'a>(
 }
 
 /// Inspect a Yjs v1 binary update without constructing a `Doc`.
-pub fn inspect_update_v1(update: &[u8]) -> Result<UpdateInspection, String> {
+pub fn inspect_update_v1(update: &(impl EncodedUpdate + ?Sized)) -> Result<UpdateInspection, String> {
     if update.is_empty() {
         return Ok(UpdateInspection {
             struct_count: 0,
@@ -600,13 +711,13 @@ pub fn inspect_update_v1(update: &[u8]) -> Result<UpdateInspection, String> {
 }
 
 /// Count Yjs structs in an encoded v1 update (matching `cloud-room-fit.ts::countEncodedStructs`).
-pub fn count_encoded_structs_v1(update: &[u8]) -> Result<u32, String> {
+pub fn count_encoded_structs_v1(update: &(impl EncodedUpdate + ?Sized)) -> Result<u32, String> {
     Ok(inspect_update_v1(update)?.struct_count)
 }
 
 fn check_update_applied_on_doc(
     doc: &Doc,
-    update: &[u8],
+    update: &(impl EncodedUpdate + ?Sized),
     require_structs: bool,
     check_delete_clock_in_sv: bool,
 ) -> Result<bool, String> {
@@ -640,7 +751,7 @@ fn check_update_applied_on_doc(
 /// True when `update` carries at least one non-skip change and `doc` already holds
 /// every struct clock and every deletion range in `update`.
 /// Mirrors `cloud-adapter-wal-restore.ts::unsentRowIsIntegrated`.
-pub fn unsent_row_is_integrated_on_doc(doc: &Doc, update: &[u8]) -> Result<bool, String> {
+pub fn unsent_row_is_integrated_on_doc(doc: &Doc, update: &(impl EncodedUpdate + ?Sized)) -> Result<bool, String> {
     check_update_applied_on_doc(doc, update, true, false)
 }
 
@@ -654,7 +765,7 @@ pub enum UnsentRowVerdict {
 
 /// Classify an unsent WAL row against a live `Doc`.
 /// Mirrors `cloud-adapter-wal-restore.ts::classifyUnsentRow`.
-pub fn classify_unsent_row_on_doc(doc: &Doc, update: &[u8], document_id: &str) -> UnsentRowVerdict {
+pub fn classify_unsent_row_on_doc(doc: &Doc, update: &(impl EncodedUpdate + ?Sized), document_id: &str) -> UnsentRowVerdict {
     if update.is_empty() {
         return UnsentRowVerdict::Integrated;
     }
@@ -872,7 +983,7 @@ pub fn doc_delete_path(doc: &Doc, root_map_name: &str, path: &[PathSeg]) -> bool
 
 /// True when applying `update` to `doc` would be a complete no-op:
 /// every struct clock is already `<= sv[client]` AND every delete range is already deleted.
-pub fn is_update_noop_on_doc(doc: &Doc, update: &[u8]) -> Result<bool, String> {
+pub fn is_update_noop_on_doc(doc: &Doc, update: &(impl EncodedUpdate + ?Sized)) -> Result<bool, String> {
     check_update_applied_on_doc(doc, update, false, true)
 }
 
@@ -889,7 +1000,7 @@ pub fn decode_state_vector_v1(sv_bytes: &[u8]) -> Result<HashMap<u64, u32>, Stri
 /// Extract any string values written to a root map entry `(map_name, key_name)`
 /// inside a Yjs v1 update (used to record `__sync.revision` tokens before GC).
 pub fn extract_root_map_string_values_v1(
-    update: &[u8],
+    update: &(impl EncodedUpdate + ?Sized),
     map_name: &str,
     key_name: &str,
 ) -> Result<Vec<String>, String> {
@@ -1936,6 +2047,7 @@ pub mod update_integrity {
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use super::EncodedUpdate;
 use yrs::block::{
     ClientID, ItemContent, BLOCK_GC_REF_NUMBER, BLOCK_ITEM_ANY_REF_NUMBER,
     BLOCK_ITEM_BINARY_REF_NUMBER, BLOCK_ITEM_DELETED_REF_NUMBER, BLOCK_ITEM_DOC_REF_NUMBER,
@@ -2000,7 +2112,7 @@ pub fn clear_all_broken_documents() {
 /// Gate for bytes that stand for a whole document (seeds, linked-window
 /// snapshots/catch-ups, Save As). Refuses broken documents or bytes that
 /// leave pending structs/deletions when applied to a fresh Doc.
-pub fn assert_encodable_state_v1(bytes: &[u8], document_id: &str) -> Result<(), String> {
+pub fn assert_encodable_state_v1(bytes: &(impl EncodedUpdate + ?Sized), document_id: &str) -> Result<(), String> {
     assert_document_not_broken(document_id)?;
     if bytes.is_empty() {
         return Ok(());
@@ -2020,7 +2132,7 @@ pub fn assert_encodable_state_v1(bytes: &[u8], document_id: &str) -> Result<(), 
 /// Pre-apply integrity check on an existing `Doc` without mutating it.
 pub fn assert_update_integrates_on_doc(
     doc: &yrs::Doc,
-    update: &[u8],
+    update: &(impl EncodedUpdate + ?Sized),
     document_id: &str,
 ) -> Result<(), String> {
     assert_document_not_broken(document_id)?;
@@ -2057,11 +2169,11 @@ struct NoopStructureObserver;
 impl UpdateStructureObserver for NoopStructureObserver {}
 
 pub(crate) fn parse_update_structure_with_observer<O: UpdateStructureObserver>(
-    update: &[u8],
+    update: &(impl EncodedUpdate + ?Sized),
     document_id: &str,
     observer: &mut O,
 ) -> Result<(Vec<(ClientID, u32, u32)>, Vec<ID>, DeleteSet), String> {
-    let mut decoder = DecoderV1::from(update);
+    let mut decoder = update.decoder();
     let mut client_segments: Vec<(ClientID, u32, u32)> = Vec::new();
     let mut references: Vec<ID> = Vec::new();
 
@@ -2168,7 +2280,7 @@ pub(crate) fn parse_update_structure_with_observer<O: UpdateStructureObserver>(
 /// Verify that `update` contains a complete glyph state (either a non-empty `name`
 /// string or a complete deleted glyph tombstone where `glyph` is empty and `name`
 /// was deleted), with no clock gaps. Mirrors `yjs-update-integrity.ts::assertCompleteGlyphState`.
-pub fn assert_complete_glyph_state_v1(update: &[u8], document_id: &str) -> Result<(), String> {
+pub fn assert_complete_glyph_state_v1(update: &(impl EncodedUpdate + ?Sized), document_id: &str) -> Result<(), String> {
     assert_document_not_broken(document_id)?;
     // CW-212 / CW-230: Wire-streaming single pass via `parse_update_structure_with_observer`,
     // avoiding `probe: yrs::Doc` and `Update::decode_v1` in the common non-conflicting case;
@@ -2343,7 +2455,7 @@ pub fn assert_complete_glyph_state_v1(update: &[u8], document_id: &str) -> Resul
 
 /// True when `update` can construct `document_id` from an empty document without gaps.
 /// Mirrors `yjs-update-integrity.ts::isCompleteDocumentState`.
-pub fn is_complete_document_state_v1(update: &[u8], document_id: &str) -> bool {
+pub fn is_complete_document_state_v1(update: &(impl EncodedUpdate + ?Sized), document_id: &str) -> bool {
     if document_id.starts_with("glyph:") {
         assert_complete_glyph_state_v1(update, document_id).is_ok()
     } else {
@@ -2458,7 +2570,7 @@ fn skip_item_content_and_len(decoder: &mut DecoderV1<'_>, info: u8) -> Result<u3
 }
 
 fn parse_update_structure(
-    update: &[u8],
+    update: &(impl EncodedUpdate + ?Sized),
     document_id: &str,
 ) -> Result<(Vec<(ClientID, u32, u32)>, Vec<ID>, DeleteSet), String> {
     parse_update_structure_with_observer(update, document_id, &mut NoopStructureObserver)
@@ -2538,7 +2650,7 @@ impl PreparedUpdate {
 /// before returning so `Update::decode_v1` never overlaps with validation structures in memory.
 pub fn validate_update_structure_against_txn(
     txn: &TransactionMut,
-    update: &[u8],
+    update: &(impl EncodedUpdate + ?Sized),
     document_id: &str,
 ) -> Result<(), PreparedApplyError> {
     assert_no_pending_state(txn, document_id).map_err(PreparedApplyError::PreApply)?;
@@ -2556,18 +2668,26 @@ pub fn validate_update_structure_against_txn(
     check.map_err(PreparedApplyError::PreApply)
 }
 
-/// CW-256: Decode a V1 Yjs update using the canonical `update_integrity` error formatter.
-pub fn decode_update_v1_for_apply(update: &[u8], document_id: &str) -> Result<Update, String> {
-    Update::decode_v1(update).map_err(|error| decode_error(document_id, error))
+/// CW-256: Decode a V1 Yjs update for a document with the state vector `known`
+/// using the canonical `update_integrity` error formatter. Blocks the document
+/// already holds are left out.
+pub fn decode_update_v1_for_apply(
+    update: &(impl EncodedUpdate + ?Sized),
+    known: &StateVector,
+    document_id: &str,
+) -> Result<Update, String> {
+    Update::decode_newer(&mut update.decoder(), known)
+        .map_err(|error| decode_error(document_id, error))
 }
 
 /// CW-64: Pure binary parse + decode into `PreparedUpdate` with zero mutex locks.
 pub fn decode_prepared_update(
-    update: &[u8],
+    update: &(impl EncodedUpdate + ?Sized),
     document_id: &str,
 ) -> Result<PreparedUpdate, String> {
     let (client_segments, references, delete_set) = parse_update_structure(update, document_id)?;
-    let decoded = Update::decode_v1(update).map_err(|error| decode_error(document_id, error))?;
+    let decoded = Update::decode(&mut update.decoder())
+        .map_err(|error| decode_error(document_id, error))?;
     Ok(PreparedUpdate {
         decoded,
         client_segments,
@@ -2579,7 +2699,7 @@ pub fn decode_prepared_update(
 /// CW-05 pre-lock step: check `BROKEN_DOCUMENTS` and decode the binary update
 /// before acquiring any global Y.Doc mutex.
 pub fn prepare_update_for_apply(
-    update: &[u8],
+    update: &(impl EncodedUpdate + ?Sized),
     document_id: &str,
 ) -> Result<PreparedUpdate, String> {
     assert_document_not_broken(document_id)?;
@@ -3059,7 +3179,7 @@ mod tests {
         assert!(matches!(err, PreparedApplyError::PreApply(ref s) if s.contains(CLOCK_GAP_ERROR)));
         // Applying u1 first passes structure validation.
         assert!(validate_update_structure_against_txn(&txn, &u1, "glyph:cw256").is_ok());
-        let decoded = decode_update_v1_for_apply(&u1, "glyph:cw256").unwrap();
+        let decoded = decode_update_v1_for_apply(&u1, &txn.state_vector(), "glyph:cw256").unwrap();
         txn.apply_update(decoded);
         assert!(assert_no_pending_state(&txn, "glyph:cw256").is_ok());
         // Now u2 passes structure validation too.

@@ -65,6 +65,7 @@ pub use counterpunch_core::interpolation;
 
 // Rust-authored Yjs batch operations for master add / reinterpolation
 mod batch_yjs_ops;
+mod js_pieces;
 
 pub use batch_yjs_ops::{
     add_axis_with_master_copies_yjs, add_master_with_interpolated_layers_yjs,

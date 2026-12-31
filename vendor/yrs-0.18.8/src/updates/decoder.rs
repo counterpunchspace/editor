@@ -72,17 +72,92 @@ pub trait Decoder: Read {
     fn read_to_end(&mut self) -> Result<&[u8], Error>;
 }
 
+/// Encoded bytes that are kept outside of this memory and copied in piece by piece.
+pub trait ByteSource {
+    fn len(&self) -> usize;
+
+    /// Fill `into` with the bytes from `start` on. Never asked for more than there is.
+    fn copy_to(&self, start: usize, into: &mut [u8]);
+}
+
+/// Bytes of a [ByteSource] held at a time, unless a single value is longer.
+const SOURCE_WINDOW: usize = 64 * 1024;
+
+struct SourceReader<'a> {
+    source: &'a dyn ByteSource,
+    window: Vec<u8>,
+    /// The bytes in `window` that are still to be read.
+    next: usize,
+    end: usize,
+    /// How much of the source has been copied so far.
+    copied: usize,
+}
+
+impl<'a> SourceReader<'a> {
+    fn remaining(&self) -> usize {
+        self.end - self.next + (self.source.len() - self.copied)
+    }
+
+    fn refill(&mut self, len: usize) -> Result<(), Error> {
+        if len > self.remaining() {
+            return Err(Error::EndOfBuffer(len));
+        }
+        let size = len.max(SOURCE_WINDOW).min(self.remaining());
+        self.window.copy_within(self.next..self.end, 0);
+        let kept = self.end - self.next;
+        if self.window.len() < size {
+            self.window.try_reserve_exact(size - self.window.len())?;
+            self.window.resize(size, 0);
+        }
+        self.source.copy_to(self.copied, &mut self.window[kept..size]);
+        self.copied += size - kept;
+        self.next = 0;
+        self.end = size;
+        Ok(())
+    }
+
+    #[inline]
+    fn read_exact(&mut self, len: usize) -> Result<&[u8], Error> {
+        if len > self.end - self.next {
+            self.refill(len)?;
+        }
+        let start = self.next;
+        self.next += len;
+        Ok(&self.window[start..self.next])
+    }
+}
+
 /// Version 1 of lib0 decoder.
 pub struct DecoderV1<'a> {
     cursor: Cursor<'a>,
+    source: Option<SourceReader<'a>>,
 }
 
 impl<'a> DecoderV1<'a> {
     pub fn new(cursor: Cursor<'a>) -> Self {
-        DecoderV1 { cursor }
+        DecoderV1 {
+            cursor,
+            source: None,
+        }
     }
 
+    /// A decoder that holds only a part of the encoded bytes at a time.
+    pub fn from_source(source: &'a dyn ByteSource) -> Self {
+        DecoderV1 {
+            cursor: Cursor::default(),
+            source: Some(SourceReader {
+                source,
+                window: Vec::new(),
+                next: 0,
+                end: 0,
+                copied: 0,
+            }),
+        }
+    }
+
+    /// Position in the bytes this decoder was made from; not for a [ByteSource].
     pub fn pos(&self) -> usize {
+        debug_assert!(self.source.is_none());
         self.cursor.next
     }
 
@@ -108,12 +183,18 @@ impl<'a> From<&'a [u8]> for DecoderV1<'a> {
 impl<'a> Read for DecoderV1<'a> {
     #[inline]
     fn read_u8(&mut self) -> Result<u8, Error> {
-        self.cursor.read_u8()
+        match &mut self.source {
+            None => self.cursor.read_u8(),
+            Some(source) => source.read_exact(1).map(|bytes| bytes[0]),
+        }
     }
 
     #[inline]
     fn read_exact(&mut self, len: usize) -> Result<&[u8], Error> {
-        self.cursor.read_exact(len)
+        match &mut self.source {
+            None => self.cursor.read_exact(len),
+            Some(source) => source.read_exact(len),
+        }
     }
 }
 
@@ -145,25 +226,25 @@ impl<'a> Decoder for DecoderV1<'a> {
 
     #[inline]
     fn read_client(&mut self) -> Result<ClientID, Error> {
-        let client: u32 = self.cursor.read_var()?;
+        let client: u32 = self.read_var()?;
         Ok(client as ClientID)
     }
 
     #[inline]
     fn read_info(&mut self) -> Result<u8, Error> {
-        self.cursor.read_u8()
+        self.read_u8()
     }
 
     #[inline]
     fn read_parent_info(&mut self) -> Result<bool, Error> {
-        let info: u32 = self.cursor.read_var()?;
+        let info: u32 = self.read_var()?;
         Ok(info == 1)
     }
 
     #[inline]
     fn read_type_ref(&mut self) -> Result<u8, Error> {
         // In Yjs we use read_var_uint but use only 7 bit. So this is equivalent.
-        self.cursor.read_u8()
+        self.read_u8()
     }
 
     #[inline]
@@ -189,7 +270,13 @@ impl<'a> Decoder for DecoderV1<'a> {
 
     #[inline]
     fn read_to_end(&mut self) -> Result<&[u8], Error> {
-        Ok(&self.cursor.buf[self.cursor.next..])
+        match &mut self.source {
+            None => Ok(&self.cursor.buf[self.cursor.next..]),
+            Some(source) => {
+                let len = source.remaining();
+                source.read_exact(len)
+            }
+        }
     }
 }
 

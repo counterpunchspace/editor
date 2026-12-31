@@ -706,24 +706,31 @@ impl Encode for Update {
 
 impl Decode for Update {
     fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
+        Self::decode_newer(decoder, &StateVector::default())
+    }
+}
+
+impl Update {
+    /// Decode an update for a document with the state vector `known`, without
+    /// the blocks that it holds already: [TransactionMut::apply_update] would
+    /// skip them. The delete set is always whole.
+    pub fn decode_newer<D: Decoder>(decoder: &mut D, known: &StateVector) -> Result<Self, Error> {
         // read blocks
         let clients_len: u32 = decoder.read_var()?;
-        let mut clients = HashMap::with_hasher(BuildHasherDefault::default());
-        clients.try_reserve(clients_len as usize)?;
-
-        let mut blocks = UpdateBlocks { clients };
+        let mut blocks = UpdateBlocks::default();
+        blocks.clients.try_reserve(clients_len as usize)?;
         for _ in 0..clients_len {
             let blocks_len = decoder.read_var::<u32>()? as usize;
 
             let client = decoder.read_client()?;
             let mut clock: u32 = decoder.read_var()?;
-            let blocks = blocks
-                .clients
-                .entry(client)
-                .or_insert_with(|| VecDeque::new());
+            let known_clock = known.get(&client);
             // Attempt to pre-allocate memory for the blocks. If the capacity overflows and
             // allocation fails, return an error.
-            blocks.try_reserve(blocks_len)?;
+            let mut newer = VecDeque::new();
+            if known_clock <= clock {
+                newer.try_reserve(blocks_len)?;
+            }
 
             for _ in 0..blocks_len {
                 let id = ID::new(client, clock);
@@ -732,7 +739,18 @@ impl Decode for Update {
                     // due to bug in the past it was possible for empty bugs to be generated
                     // even though they had no effect on the document store
                     clock += block.len();
-                    blocks.push_back(block);
+                    if known_clock == 0 || clock > known_clock {
+                        newer.push_back(block);
+                    }
+                }
+            }
+            // `integrate` stops at a client without blocks.
+            if known_clock == 0 || !newer.is_empty() {
+                match blocks.clients.entry(client) {
+                    Entry::Vacant(e) => {
+                        e.insert(newer);
+                    }
+                    Entry::Occupied(mut e) => e.get_mut().append(&mut newer),
                 }
             }
         }
