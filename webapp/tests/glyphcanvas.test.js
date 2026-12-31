@@ -5781,6 +5781,43 @@ describe('GlyphCanvas property panel metrics edits', () => {
         expect(canvas.requestRepaintAfterCompile).not.toHaveBeenCalled();
     });
 
+    test('a compile that ends an idle view lock paints before it updates the property panel', async () => {
+        const { setupFontLoadingListener } = require('../js/glyph-canvas');
+        setupFontLoadingListener();
+        const order = [];
+        jest.spyOn(canvas, 'setFont').mockResolvedValue(undefined);
+        jest.spyOn(canvas, 'hasPendingIdleViewLock').mockReturnValue(true);
+        canvas.initialFontLoaded = true;
+        canvas.consumeIdleViewLockAfterReshape = jest.fn();
+        canvas.reapplyIdleViewLock = jest.fn();
+        canvas.featuresManager.updateFeaturesUI = jest.fn().mockResolvedValue();
+        canvas.textRunEditor.shapeText = jest.fn(() => {
+            order.push('shape');
+            canvas.textRunEditor.call('cursormoved');
+        });
+        canvas.render = jest.fn(() => order.push('paint'));
+        canvas.updatePropertyPanel = jest.fn(() => order.push('panel'));
+        canvas.updatePropertiesUI = jest.fn(async () => {
+            order.push('panel');
+        });
+
+        window.dispatchEvent(
+            new CustomEvent('editingFontCompiled', {
+                detail: {
+                    fontBytes: new Uint8Array([1, 2, 3]),
+                    compilationMode: 'full',
+                    dragActive: false,
+                    editType: 'outline'
+                }
+            })
+        );
+        await new Promise((resolve) => setTimeout(resolve, 100));
+
+        expect(order.slice(0, 2)).toEqual(['shape', 'paint']);
+        expect(order).toContain('panel');
+        expect(canvas._suppressCursorMovedPropertyPanelUpdate).toBe(false);
+    });
+
     test('PM-48: editingFontCompiled defers updateFeaturesUI to post-paint rAF after initial load except on feature edits', async () => {
         const { setupFontLoadingListener } = require('../js/glyph-canvas');
         setupFontLoadingListener();
