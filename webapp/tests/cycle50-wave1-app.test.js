@@ -102,7 +102,9 @@ describe('Cycle 50 Wave 1 — TS App & Serialization fixes (PM-28, PM-29, PM-30,
 
     describe('PM-29: cloneJsonNormalizedValue fast path avoids JSON.parse/stringify on hot glyph writes', () => {
         test('clones plain objects, arrays, and primitives with JSON semantics without calling JSON.parse or JSON.stringify', () => {
-            const { cloneJsonNormalizedValue } = require('../js/rust-doc-store');
+            const {
+                cloneJsonNormalizedValue
+            } = require('../js/rust-doc-store');
             const parseSpy = jest.spyOn(JSON, 'parse');
             const stringifySpy = jest.spyOn(JSON, 'stringify');
 
@@ -119,7 +121,16 @@ describe('Cycle 50 Wave 1 — TS App & Serialization fixes (PM-28, PM-29, PM-30,
                 inf: Infinity,
                 negInf: -Infinity,
                 negZero: -0,
-                arr: [1, undefined, () => {}, Symbol('x'), NaN, Infinity, -0, shared],
+                arr: [
+                    1,
+                    undefined,
+                    () => {},
+                    Symbol('x'),
+                    NaN,
+                    Infinity,
+                    -0,
+                    shared
+                ],
                 nested: {
                     keep: 'yes',
                     drop: undefined,
@@ -157,7 +168,9 @@ describe('Cycle 50 Wave 1 — TS App & Serialization fixes (PM-28, PM-29, PM-30,
         });
 
         test('falls back to JSON.parse/stringify for custom toJSON, non-plain prototypes, and circular references', () => {
-            const { cloneJsonNormalizedValue } = require('../js/rust-doc-store');
+            const {
+                cloneJsonNormalizedValue
+            } = require('../js/rust-doc-store');
             const parseSpy = jest.spyOn(JSON, 'parse');
 
             const withToJson = {
@@ -314,7 +327,9 @@ describe('Cycle 50 Wave 1 — TS App & Serialization fixes (PM-28, PM-29, PM-30,
             expect(featureFetchPaths.length).toBeLessThanOrEqual(1);
             const featureSnapshots = snapshotSpy.mock.calls.filter(([arg]) => {
                 const p = rustDocStore.getRustDocPath(arg);
-                return Array.isArray(p) && p.length === 1 && p[0] === 'features';
+                return (
+                    Array.isArray(p) && p.length === 1 && p[0] === 'features'
+                );
             });
             expect(featureSnapshots.length).toBe(0);
         });
@@ -322,7 +337,9 @@ describe('Cycle 50 Wave 1 — TS App & Serialization fixes (PM-28, PM-29, PM-30,
         test('outline-editor skips snapshotRustDocProxy for empty guides array proxy in _reconcileDrawingBeforeDragSave', () => {
             const rustDocStore = require('../js/rust-doc-store');
             const { Font } = require('../js/babelfont-model');
-            const { OutlineEditor } = require('../js/glyph-canvas/outline-editor');
+            const {
+                OutlineEditor
+            } = require('../js/glyph-canvas/outline-editor');
 
             const font = Font.fromData({
                 format_version: 1,
@@ -354,7 +371,11 @@ describe('Cycle 50 Wave 1 — TS App & Serialization fixes (PM-28, PM-29, PM-30,
 
             const fakeEditor = {
                 resolveCurrentWorkingDrawingWritePolicy: () => ({
-                    reconcileFromStored: { guides: true, anchors: true, width: false }
+                    reconcileFromStored: {
+                        guides: true,
+                        anchors: true,
+                        width: false
+                    }
                 }),
                 _reconcilePendingRemoteDrawingFieldsBeforeDragSave: () => null
             };

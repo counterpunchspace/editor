@@ -42,7 +42,12 @@ function makeSimpleFontData(glyphCount = 1) {
                             id: `p-${i}`,
                             closed: true,
                             nodes: [
-                                { id: `n0-${i}`, x: 10, y: 0, nodetype: 'Line' },
+                                {
+                                    id: `n0-${i}`,
+                                    x: 10,
+                                    y: 0,
+                                    nodetype: 'Line'
+                                },
                                 {
                                     id: `n1-${i}`,
                                     x: 110,

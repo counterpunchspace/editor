@@ -64,10 +64,30 @@ function makeTransformCascadeFontData() {
                                 id: 'path-dot',
                                 closed: true,
                                 nodes: [
-                                    { id: 'd-0', x: 0, y: 600, nodetype: 'Line' },
-                                    { id: 'd-1', x: 50, y: 600, nodetype: 'Line' },
-                                    { id: 'd-2', x: 50, y: 650, nodetype: 'Line' },
-                                    { id: 'd-3', x: 0, y: 650, nodetype: 'Line' }
+                                    {
+                                        id: 'd-0',
+                                        x: 0,
+                                        y: 600,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'd-1',
+                                        x: 50,
+                                        y: 600,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'd-2',
+                                        x: 50,
+                                        y: 650,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'd-3',
+                                        x: 0,
+                                        y: 650,
+                                        nodetype: 'Line'
+                                    }
                                 ]
                             }
                         ],
@@ -344,7 +364,10 @@ describe('Cycle 47 Wave 8 — PM-8: In-transaction batching & O(N) net-op reduct
                 }
                 const priorIndex = lastSlotIndexByPathKey.get(pathKey);
                 let mergeIndex = -1;
-                if (priorIndex !== undefined && slots[priorIndex].coalesceable) {
+                if (
+                    priorIndex !== undefined &&
+                    slots[priorIndex].coalesceable
+                ) {
                     let blocked = false;
                     for (let i = slots.length - 1; i > priorIndex; i -= 1) {
                         if (pathsOverlap(slots[i].applyPath, applyPath)) {
@@ -405,13 +428,27 @@ describe('Cycle 47 Wave 8 — PM-8: In-transaction batching & O(N) net-op reduct
         for (let i = 0; i < 80; i += 1) {
             leafOps.push({
                 op: 'set',
-                path: ['glyphs', 'p', 'layers', 'M1', 'nodePositionsById', `n-${i}`],
+                path: [
+                    'glyphs',
+                    'p',
+                    'layers',
+                    'M1',
+                    'nodePositionsById',
+                    `n-${i}`
+                ],
                 oldValue: `${i} 0`,
                 newValue: `${i + 10} 0`
             });
             leafOps.push({
                 op: 'set',
-                path: ['glyphs', 'p', 'layers', 'M1', 'nodePositionsById', `n-${i}`],
+                path: [
+                    'glyphs',
+                    'p',
+                    'layers',
+                    'M1',
+                    'nodePositionsById',
+                    `n-${i}`
+                ],
                 oldValue: `${i + 10} 0`,
                 newValue: `${i + 10} 20`
             });
@@ -423,23 +460,83 @@ describe('Cycle 47 Wave 8 — PM-8: In-transaction batching & O(N) net-op reduct
         // 2. Complex overlapping ancestor/descendant, numeric/string, snapshot, and root barriers
         const mixedOps = [
             // Child set, then ancestor set, then child set -> ancestor blocks coalescing
-            { op: 'set', path: ['glyphs', 'p', 'layers', 'M1', 'anchors', 0, 'x'], oldValue: 1, newValue: 2 },
-            { op: 'set', path: ['glyphs', 'p', 'layers', 'M1', 'anchors', 0], oldValue: { x: 2 }, newValue: { x: 5 } },
-            { op: 'set', path: ['glyphs', 'p', 'layers', 'M1', 'anchors', 0, 'x'], oldValue: 5, newValue: 6 },
+            {
+                op: 'set',
+                path: ['glyphs', 'p', 'layers', 'M1', 'anchors', 0, 'x'],
+                oldValue: 1,
+                newValue: 2
+            },
+            {
+                op: 'set',
+                path: ['glyphs', 'p', 'layers', 'M1', 'anchors', 0],
+                oldValue: { x: 2 },
+                newValue: { x: 5 }
+            },
+            {
+                op: 'set',
+                path: ['glyphs', 'p', 'layers', 'M1', 'anchors', 0, 'x'],
+                oldValue: 5,
+                newValue: 6
+            },
             // Parent set, then descendant set, then parent set -> descendant blocks coalescing
-            { op: 'set', path: ['glyphs', 'p', 'layers', 'M1', 'anchors', 1], oldValue: { x: 10 }, newValue: { x: 20 } },
-            { op: 'set', path: ['glyphs', 'p', 'layers', 'M1', 'anchors', 1, 'y'], oldValue: 0, newValue: 9 },
-            { op: 'set', path: ['glyphs', 'p', 'layers', 'M1', 'anchors', 1], oldValue: { x: 20, y: 9 }, newValue: { x: 30, y: 9 } },
+            {
+                op: 'set',
+                path: ['glyphs', 'p', 'layers', 'M1', 'anchors', 1],
+                oldValue: { x: 10 },
+                newValue: { x: 20 }
+            },
+            {
+                op: 'set',
+                path: ['glyphs', 'p', 'layers', 'M1', 'anchors', 1, 'y'],
+                oldValue: 0,
+                newValue: 9
+            },
+            {
+                op: 'set',
+                path: ['glyphs', 'p', 'layers', 'M1', 'anchors', 1],
+                oldValue: { x: 20, y: 9 },
+                newValue: { x: 30, y: 9 }
+            },
             // Numeric 0 vs string '0' overlap barrier
-            { op: 'set', path: ['masters', 0, 'kerning', 'a/a'], oldValue: 0, newValue: 10 },
-            { op: 'set', path: ['masters', '0', 'kerning', 'a/a'], oldValue: 10, newValue: 15 },
-            { op: 'set', path: ['masters', 0, 'kerning', 'a/a'], oldValue: 15, newValue: 20 },
+            {
+                op: 'set',
+                path: ['masters', 0, 'kerning', 'a/a'],
+                oldValue: 0,
+                newValue: 10
+            },
+            {
+                op: 'set',
+                path: ['masters', '0', 'kerning', 'a/a'],
+                oldValue: 10,
+                newValue: 15
+            },
+            {
+                op: 'set',
+                path: ['masters', 0, 'kerning', 'a/a'],
+                oldValue: 15,
+                newValue: 20
+            },
             // Disjoint leaf that reverts to original -> dropped as no-op
-            { op: 'set', path: ['glyphs', 'p', 'layers', 'M1', 'width'], oldValue: 600, newValue: 650 },
-            { op: 'set', path: ['glyphs', 'p', 'layers', 'M1', 'width'], oldValue: 650, newValue: 600 },
+            {
+                op: 'set',
+                path: ['glyphs', 'p', 'layers', 'M1', 'width'],
+                oldValue: 600,
+                newValue: 650
+            },
+            {
+                op: 'set',
+                path: ['glyphs', 'p', 'layers', 'M1', 'width'],
+                oldValue: 650,
+                newValue: 600
+            },
             // Empty root path barrier
             { op: 'set', path: ['upm'], oldValue: 1000, newValue: 1200 },
-            { op: 'set', path: [], oldValue: { upm: 1200 }, newValue: { upm: 1500 } },
+            {
+                op: 'set',
+                path: [],
+                oldValue: { upm: 1200 },
+                newValue: { upm: 1500 }
+            },
             { op: 'set', path: ['upm'], oldValue: 1500, newValue: 1600 }
         ];
         expect(engine._reduceToNetChangingOperations(mixedOps)).toEqual(

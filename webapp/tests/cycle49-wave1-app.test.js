@@ -10,7 +10,8 @@ describe('Cycle 49 Wave 1 — TS App, Codepoint Peak (< 100ms) & JSON-Purge fixe
         test('invalidates cached editing subset when fontModel.topologyVersion increments without _sparseTopologyVersion bump', () => {
             const fontManager = require('../js/font-manager').default;
             const origLastDerived = fontManager._lastDerivedTextSubset;
-            const origSparseTopologyVersion = fontManager._sparseTopologyVersion;
+            const origSparseTopologyVersion =
+                fontManager._sparseTopologyVersion;
 
             let modelTopologyVersion = 1;
             const fakeFontModel = {
@@ -222,7 +223,9 @@ describe('Cycle 49 Wave 1 — TS App, Codepoint Peak (< 100ms) & JSON-Purge fixe
             const restingDrawing = require('../js/resting-drawing-json');
             const babelfontModel = require('../js/babelfont-model');
             const fontManager = require('../js/font-manager').default;
-            const { OutlineEditor } = require('../js/glyph-canvas/outline-editor');
+            const {
+                OutlineEditor
+            } = require('../js/glyph-canvas/outline-editor');
 
             let mockRevision = 10;
             jest.spyOn(rustDocStore, 'getRustDocHandle').mockImplementation(
@@ -312,7 +315,9 @@ describe('Cycle 49 Wave 1 — TS App, Codepoint Peak (< 100ms) & JSON-Purge fixe
 
         test('syncWorkingDrawingDataToModel and _reconcileDrawingBeforeDragSave skip re-cloning anchors/guides when already reconciled', () => {
             const babelfontModel = require('../js/babelfont-model');
-            const { OutlineEditor } = require('../js/glyph-canvas/outline-editor');
+            const {
+                OutlineEditor
+            } = require('../js/glyph-canvas/outline-editor');
             const cloneSpy = jest
                 .spyOn(babelfontModel, 'cloneJsonValue')
                 .mockImplementation((v) => JSON.parse(JSON.stringify(v)));

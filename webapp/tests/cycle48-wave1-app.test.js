@@ -581,7 +581,15 @@ describe('Cycle 48 Wave 1 — App, Overview < 100ms Peak, JSON Purge & OpenType 
                 setScript: jest.fn(),
                 setLanguage: jest.fn(),
                 guessSegmentProperties: jest.fn(),
-                json: () => [{ g: 1, ax: activeFeatures === '+liga' ? 500 : 600, dx: 0, dy: 0, cl: 0 }],
+                json: () => [
+                    {
+                        g: 1,
+                        ax: activeFeatures === '+liga' ? 500 : 600,
+                        dx: 0,
+                        dy: 0,
+                        cl: 0
+                    }
+                ],
                 destroy: jest.fn()
             });
 

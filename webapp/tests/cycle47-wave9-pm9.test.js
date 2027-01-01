@@ -211,12 +211,7 @@ describe('PM-9: deduplicate synchronous shard byte measurement in _commitOperati
             // 2. Now the shard has crossed MAX_SHARD_BYTES; next commit that
             // does not shrink it must be rejected by the pre-write gate.
             simulatedShardBytes = MAX_SHARD_BYTES + 1024;
-            bridge.recordChange(
-                ['names'],
-                'familyName',
-                'PM9Test',
-                'PM9Test2'
-            );
+            bridge.recordChange(['names'], 'familyName', 'PM9Test', 'PM9Test2');
             expect(plugin.rejections).toHaveLength(1);
             expect(plugin.rejections[0].kind).toBe('shard');
             expect(bridge.getFontJsonSnapshot().names.familyName).toBe(

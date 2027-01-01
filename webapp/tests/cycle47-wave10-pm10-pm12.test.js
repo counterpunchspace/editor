@@ -79,26 +79,66 @@ function makeTestFontData() {
                                 closed: true,
                                 nodes: [
                                     { id: 'n0', x: 10, y: 0, nodetype: 'Line' },
-                                    { id: 'n1', x: 110, y: 0, nodetype: 'Line' },
-                                    { id: 'n2', x: 110, y: 200, nodetype: 'Line' }
+                                    {
+                                        id: 'n1',
+                                        x: 110,
+                                        y: 0,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'n2',
+                                        x: 110,
+                                        y: 200,
+                                        nodetype: 'Line'
+                                    }
                                 ]
                             },
                             {
                                 id: 'p-2',
                                 closed: true,
                                 nodes: [
-                                    { id: 'n3', x: 200, y: 0, nodetype: 'Line' },
-                                    { id: 'n4', x: 300, y: 0, nodetype: 'Line' },
-                                    { id: 'n5', x: 300, y: 200, nodetype: 'Line' }
+                                    {
+                                        id: 'n3',
+                                        x: 200,
+                                        y: 0,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'n4',
+                                        x: 300,
+                                        y: 0,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'n5',
+                                        x: 300,
+                                        y: 200,
+                                        nodetype: 'Line'
+                                    }
                                 ]
                             },
                             {
                                 id: 'p-3',
                                 closed: true,
                                 nodes: [
-                                    { id: 'n6', x: 400, y: 0, nodetype: 'Line' },
-                                    { id: 'n7', x: 500, y: 0, nodetype: 'Line' },
-                                    { id: 'n8', x: 500, y: 200, nodetype: 'Line' }
+                                    {
+                                        id: 'n6',
+                                        x: 400,
+                                        y: 0,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'n7',
+                                        x: 500,
+                                        y: 0,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'n8',
+                                        x: 500,
+                                        y: 200,
+                                        nodetype: 'Line'
+                                    }
                                 ]
                             }
                         ],
@@ -116,8 +156,18 @@ function makeTestFontData() {
                                 closed: true,
                                 nodes: [
                                     { id: 'bn0', x: 0, y: 0, nodetype: 'Line' },
-                                    { id: 'bn1', x: 50, y: 0, nodetype: 'Line' },
-                                    { id: 'bn2', x: 50, y: 50, nodetype: 'Line' }
+                                    {
+                                        id: 'bn1',
+                                        x: 50,
+                                        y: 0,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'bn2',
+                                        x: 50,
+                                        y: 50,
+                                        nodetype: 'Line'
+                                    }
                                 ]
                             }
                         ],
@@ -408,7 +458,9 @@ describe('PM-11b: batch consecutive nodePositionsById ops per drawing in _transa
             (yrsHandle, mapRefId, drawingId, entriesJson) => {
                 const entries = JSON.parse(entriesJson);
                 batchCalls.push({ drawingId, entries });
-                callOrder.push(`batch:${drawingId}:${entries.map(([id]) => id).join(',')}`);
+                callOrder.push(
+                    `batch:${drawingId}:${entries.map(([id]) => id).join(',')}`
+                );
                 // Apply via yrs_map_set_path so the Y.Doc remains valid
                 for (const [nodeId, val] of entries) {
                     origSetPath.call(
@@ -589,9 +641,9 @@ describe('PM-11b: batch consecutive nodePositionsById ops per drawing in _transa
             );
             bridge.endTransaction();
 
-            expect(backend.yrs_drawing_set_node_positions).toHaveBeenCalledTimes(
-                1
-            );
+            expect(
+                backend.yrs_drawing_set_node_positions
+            ).toHaveBeenCalledTimes(1);
             expect(
                 bridge.getYValue([
                     'glyphs',
@@ -690,7 +742,10 @@ describe('PM-12: do not block committedChangeRefreshQueue on slow workerSettledP
 
             // Resolved before slowWorkerSyncPromise settled!
             expect(requestCompile).toHaveBeenCalledTimes(1);
-            expect(events).toEqual(['requestCompile', 'glyphChanged:base,comp']);
+            expect(events).toEqual([
+                'requestCompile',
+                'glyphChanged:base,comp'
+            ]);
         } finally {
             resolveWorkerSync();
             window.removeEventListener('glyphChanged', glyphChangedListener);

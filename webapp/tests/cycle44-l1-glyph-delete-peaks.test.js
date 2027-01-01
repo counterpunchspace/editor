@@ -250,7 +250,11 @@ describe('Cycle 44 — L1 glyph-delete peak pass', () => {
                                     {
                                         id: 'M1',
                                         shapes: [
-                                            { Component: { reference: 'missing' } }
+                                            {
+                                                Component: {
+                                                    reference: 'missing'
+                                                }
+                                            }
                                         ]
                                     }
                                 ]

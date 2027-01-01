@@ -29,7 +29,9 @@ describe('PM-2: getInktrapConfig and readPathStrokeSettings fast-path & minimal 
             Object.defineProperty(fsWithoutInktraps, 'shouldNotSerialize', {
                 enumerable: true,
                 get() {
-                    throw new Error('Unexpected serialization of unrelated key');
+                    throw new Error(
+                        'Unexpected serialization of unrelated key'
+                    );
                 }
             });
             const cfgDefault = getInktrapConfig({
@@ -46,7 +48,9 @@ describe('PM-2: getInktrapConfig and readPathStrokeSettings fast-path & minimal 
             Object.defineProperty(fsWithInktraps, 'shouldNotSerialize', {
                 enumerable: true,
                 get() {
-                    throw new Error('Unexpected serialization of unrelated key');
+                    throw new Error(
+                        'Unexpected serialization of unrelated key'
+                    );
                 }
             });
             const cfgEnabled = getInktrapConfig({
@@ -90,7 +94,9 @@ describe('PM-2: getInktrapConfig and readPathStrokeSettings fast-path & minimal 
             Object.defineProperty(fsNoStroke, 'shouldNotSerialize', {
                 enumerable: true,
                 get() {
-                    throw new Error('Unexpected serialization of unrelated key');
+                    throw new Error(
+                        'Unexpected serialization of unrelated key'
+                    );
                 }
             });
             expect(readPathStrokeSettings(fsNoStroke)).toBeNull();
@@ -111,7 +117,9 @@ describe('PM-2: getInktrapConfig and readPathStrokeSettings fast-path & minimal 
             Object.defineProperty(fsWithStroke, 'shouldNotSerialize', {
                 enumerable: true,
                 get() {
-                    throw new Error('Unexpected serialization of unrelated key');
+                    throw new Error(
+                        'Unexpected serialization of unrelated key'
+                    );
                 }
             });
             const settings = readPathStrokeSettings(fsWithStroke);

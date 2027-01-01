@@ -49,9 +49,24 @@ function makeNodeBatchFontData() {
                                 closed: true,
                                 nodes: [
                                     { id: 'n0', x: 10, y: 0, nodetype: 'Line' },
-                                    { id: 'n1', x: 110, y: 0, nodetype: 'Line' },
-                                    { id: 'n2', x: 110, y: 200, nodetype: 'Line' },
-                                    { id: 'n3', x: 10, y: 200, nodetype: 'Line' }
+                                    {
+                                        id: 'n1',
+                                        x: 110,
+                                        y: 0,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'n2',
+                                        x: 110,
+                                        y: 200,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'n3',
+                                        x: 10,
+                                        y: 200,
+                                        nodetype: 'Line'
+                                    }
                                 ]
                             }
                         ],
@@ -98,8 +113,18 @@ function makeCompositeFontData() {
                                 closed: true,
                                 nodes: [
                                     { id: 'b0', x: 20, y: 0, nodetype: 'Line' },
-                                    { id: 'b1', x: 120, y: 0, nodetype: 'Line' },
-                                    { id: 'b2', x: 120, y: 200, nodetype: 'Line' }
+                                    {
+                                        id: 'b1',
+                                        x: 120,
+                                        y: 0,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'b2',
+                                        x: 120,
+                                        y: 200,
+                                        nodetype: 'Line'
+                                    }
                                 ]
                             }
                         ],
@@ -189,8 +214,18 @@ function makeCompositeFontData() {
                                 closed: true,
                                 nodes: [
                                     { id: 'bg0', x: 0, y: 0, nodetype: 'Line' },
-                                    { id: 'bg1', x: 50, y: 0, nodetype: 'Line' },
-                                    { id: 'bg2', x: 50, y: 50, nodetype: 'Line' }
+                                    {
+                                        id: 'bg1',
+                                        x: 50,
+                                        y: 0,
+                                        nodetype: 'Line'
+                                    },
+                                    {
+                                        id: 'bg2',
+                                        x: 50,
+                                        y: 50,
+                                        nodetype: 'Line'
+                                    }
                                 ]
                             }
                         ],
@@ -525,9 +560,8 @@ describe('PM-13: undoSync / redoSync hot-path optimizations', () => {
             ).mockImplementation((...args) => {
                 const res = origRebuild(...args);
                 const docView = engine._docView();
-                const baseWidth = docView.glyphs.find(
-                    (g) => g.name === 'base'
-                ).layers[0].width;
+                const baseWidth = docView.glyphs.find((g) => g.name === 'base')
+                    .layers[0].width;
                 for (const name of ['comp1', 'comp2']) {
                     const g = docView.glyphs.find((gl) => gl.name === name);
                     if (g?.layers?.[0]) {
