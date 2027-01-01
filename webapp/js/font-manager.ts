@@ -511,6 +511,8 @@ export async function serializeFolderSourceEntries(
         document?: string;
         /** Designspace: its text on disk, if there is one. */
         documentText?: string;
+        /** Designspace: see `FolderSourceState.foreignNames`. */
+        namesOnDisk?: string[];
     },
     glyphsVersion: GlyphsFormatVersion | null = null
 ): Promise<FolderSourceEntries | null> {
@@ -1282,6 +1284,10 @@ export class OpenedFont {
         const { isOrigin, isChangedElsewhere } = state;
         const document = state.layout.document;
         const documentText = state.documentText();
+        const namesOnDisk =
+            format === 'designspace'
+                ? await state.foreignNames(adapter, root)
+                : undefined;
         let entries: FolderSourceEntries | null = null;
         if (window.fontManager?.isLinkedLocalSparseFont?.()) {
             await window.fontManager.hydrateAllLocalGlyphs();
@@ -1311,6 +1317,7 @@ export class OpenedFont {
                             isChangedElsewhere,
                             document,
                             documentText,
+                            namesOnDisk,
                             ...glyphsSaveVersionField
                         })
                     ])
@@ -1330,7 +1337,8 @@ export class OpenedFont {
                         isOrigin,
                         isChangedElsewhere,
                         document,
-                        documentText
+                        documentText,
+                        namesOnDisk
                     },
                     this.glyphsSaveVersion
                 );
@@ -1368,6 +1376,7 @@ export class OpenedFont {
                             isChangedElsewhere,
                             document,
                             documentText,
+                            namesOnDisk,
                             ...glyphsSaveVersionField
                         })
                     ])
@@ -1383,7 +1392,8 @@ export class OpenedFont {
                         isOrigin,
                         isChangedElsewhere,
                         document,
-                        documentText
+                        documentText,
+                        namesOnDisk
                     },
                     this.glyphsSaveVersion
                 )) as FolderSourceEntries;

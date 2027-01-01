@@ -1445,6 +1445,101 @@ describe('designspace projects', () => {
         expect(widthsOfA(font)).toEqual({ ...before, 112: before[112] + 7 });
     });
 
+    /** Another font's UFO, and its files. */
+    function addForeignUfo(files, ufo) {
+        const own = ['metainfo.plist', 'glyphs/A_.glif'].map((file) => [
+            `${ufo}/${file}`,
+            new TextEncoder().encode(`another font’s ${file}`)
+        ]);
+        for (const [file, bytes] of own) files.set(file, bytes);
+        return () => [...files].filter(([file]) => file.startsWith(`${ufo}/`));
+    }
+
+    const ufosIn = (files, folder) =>
+        [...files.keys()]
+            .filter((file) => file.startsWith(`${folder}/`))
+            .filter((file) => file.endsWith('.ufo/metainfo.plist'))
+            .map((file) => file.slice(folder.length + 1).split('/')[0])
+            .sort();
+
+    test('CW-84: a new station never takes the UFO of another font', async () => {
+        const { font, files, writes } = await openLiveProject();
+        const foreign = addForeignUfo(
+            files,
+            `${ROOT}/YanoneKaffeesatz-Medium.ufo`
+        );
+        const before = foreign();
+        const ufos = ufosIn(files, ROOT);
+        const data = JSON.parse(JSON.stringify(font.babelfontData));
+        const station = JSON.parse(JSON.stringify(data.masters[1]));
+        const copied = station.id;
+        Object.assign(station, { id: 'added', name: { dflt: 'Medium' } });
+        station.location.wght = 80;
+        delete station.format_specific['norad.designspace.filename'];
+        data.masters.push(station);
+        for (const { layers } of data.glyphs) {
+            const drawing = layers.find(
+                ({ master }) =>
+                    master?.type === 'DefaultForMaster' &&
+                    master.master === copied
+            );
+            if (!drawing) continue;
+            const copy = JSON.parse(JSON.stringify(drawing));
+            copy.id = `${drawing.id}-added`;
+            copy.master.master = 'added';
+            layers.push(copy);
+        }
+        useEngine(font, data);
+        await saveWhole(font);
+        expect(foreign()).toEqual(before);
+        const expected = [...ufos, 'YanoneKaffeesatz-Medium2.ufo'].sort();
+        expect(ufosIn(files, ROOT)).toEqual(expected);
+
+        // From now on that UFO is the station's.
+        writes.length = 0;
+        await saveWhole(font);
+        expect(writes).toEqual([]);
+        expect(ufosIn(files, ROOT)).toEqual(expected);
+    });
+
+    test.each(['Bold', 'ExtraLight'])(
+        'CW-84: Save As leaves another font’s %s UFO alone',
+        async (style) => {
+            const ufo = `YanoneKaffeesatz-${style}.ufo`;
+            const { saveCurrentFontAs } = require('../js/font-files');
+            const { font, files, writes, deletions, plugin } =
+                await openLiveProject();
+            const foreign = addForeignUfo(files, `/others/${ufo}`);
+            const before = foreign();
+            const { fontManager: previousManager } = window;
+            window.fontManager = fontManager;
+            try {
+                await saveCurrentFontAs(plugin, `/others/${DOCUMENT}`, {
+                    exists: false
+                });
+            } finally {
+                window.fontManager = previousManager;
+            }
+            expect(foreign()).toEqual(before);
+            const ufos = ufosIn(files, '/others');
+            expect(ufos).toHaveLength(3);
+            const own = ufos.filter((name) => name !== ufo);
+            const document = readText(files, `/others/${DOCUMENT}`);
+            for (const name of own)
+                expect(document).toContain(`filename="${name}"`);
+            expect(document).not.toContain(`filename="${ufo}"`);
+
+            writes.length = 0;
+            editWidth(font, 'A', 10);
+            font.fontModel = Font.fromData(font.babelfontData);
+            await font.save();
+            expect(writes).toHaveLength(1);
+            expect(writes[0]).toMatch(/^\/others\/.*\.ufo\/glyphs\/A_\.glif$/);
+            expect(foreign()).toEqual(before);
+            expect(deletions).toEqual([]);
+        }
+    );
+
     test('files beside the project are not part of it', async () => {
         const { files, committed } = await openProject();
         const reloadSpy = jest.spyOn(

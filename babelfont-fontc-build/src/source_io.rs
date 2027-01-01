@@ -842,6 +842,9 @@ pub(crate) struct SourceSaveRequest {
     /// which UFO each station is in.
     #[serde(default)]
     document_text: Option<String>,
+    /// Designspace only: the names of what else is in the document's folder.
+    #[serde(default)]
+    names_on_disk: Vec<String>,
     /// Glyphs package only: optional target Glyphs format version (`3` or `4`).
     #[serde(default)]
     glyphs_save_version: Option<u8>,
@@ -859,7 +862,8 @@ pub(crate) fn js_error(context: &str) -> impl Fn(babelfont::BabelfontError) -> J
 /// `{ "glyphs": [names] | null, "fontLevel": bool, "layoutEntries": { path: text } }`:
 /// with `glyphs`, only those glyphs' files are written (and the font-level
 /// files with `fontLevel`), so that a change to one glyph saves one file.
-/// `documentText` is the text of the designspace document on disk.
+/// `documentText` is the text of the designspace document on disk, and
+/// `namesOnDisk` names what else is in its folder: no new UFO takes its place.
 /// `isOrigin` says that the font was read from there: anywhere else its UFOs
 /// get the code of the files that their features include. With
 /// `isChangedElsewhere`, glyphs that only the files have are another app's and
@@ -926,9 +930,14 @@ pub(crate) fn save_font_source_entries_for_font(
         "designspace" => {
             let prepared =
                 prepare_font_for_source_save(font, UFO_LIB_FORMAT_KEY, None, include_font_level);
+            let on_disk = babelfont::convertors::designspace::OnDisk {
+                document: request.document_text.as_deref(),
+                names: &request.names_on_disk,
+                is_origin: request.is_origin,
+            };
             let layouts = babelfont::convertors::designspace::layouts_for_font(
                 &prepared,
-                request.document_text.as_deref(),
+                on_disk,
                 &request.layout_entries,
             )
             .map_err(js_error("Failed to read UFO layouts"))?
@@ -939,7 +948,7 @@ pub(crate) fn save_font_source_entries_for_font(
                 &prepared,
                 babelfont::convertors::designspace::DesignspaceSaveRequest {
                     document: &request.document,
-                    on_disk: request.document_text.as_deref(),
+                    on_disk,
                     layouts: &layouts,
                     glyphs: request.glyphs.as_deref(),
                     font_level: request.font_level,

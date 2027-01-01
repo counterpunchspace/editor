@@ -303,6 +303,8 @@ type RateLimitCheckingAdapter = FileSystemAdapter & {
     checkRateLimitForFiles?: (paths: string[]) => Promise<void>;
 };
 
+const baseNameOf = (path: string) => path.replace(/\/+$/, '').split('/').pop();
+
 async function collectFolderSourceFilePaths(
     adapter: FileSystemAdapter,
     rootPath: string,
@@ -317,8 +319,7 @@ async function collectFolderSourceFilePaths(
         const items = await adapter.scanDirectory(directory);
         const subdirectories: Array<{ path: string; relPrefix: string }> = [];
         for (const [name, item] of Object.entries(items)) {
-            const baseName =
-                item.path.replace(/\/+$/, '').split('/').pop() || name;
+            const baseName = baseNameOf(item.path) || name;
             const relativePath = relPrefix
                 ? `${relPrefix}/${baseName}`
                 : baseName;
@@ -721,6 +722,23 @@ export class FolderSourceState {
             ...unread.map((path) => [path, '']),
             ...texts
         ]);
+    }
+
+    /**
+     * The names of what is in the project's folder `root` without being part
+     * of it: a new UFO must not take the place of another font's.
+     */
+    async foreignNames(
+        adapter: FileSystemAdapter,
+        root: string
+    ): Promise<string[]> {
+        const own = new Set(
+            [...this.hashes.keys()].map((path) => path.split('/')[0])
+        );
+        const items = Object.entries(await adapter.scanDirectory(root || '/'));
+        return items
+            .map(([name, { path }]) => baseNameOf(path) || name)
+            .filter((name) => !own.has(name));
     }
 
     /** The package's `fontinfo.plist` text (.glyphspackage). */
