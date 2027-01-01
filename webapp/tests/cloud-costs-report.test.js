@@ -92,6 +92,30 @@ describe('what Cloudflare billed for a font', () => {
         expect(messages[2]).toContain('Account Analytics');
     });
 
+    test('has settled when only the sampled requests still differ', () => {
+        // Two readings of 1 January 2027, of the same minutes.
+        const before = {
+            httpRequests: 459,
+            wsMessages: 8,
+            rowsRead: 2033,
+            durationGbSeconds: 3.1467096320000008
+        };
+        const settledAfter = (change) =>
+            run(`import { settled } from './cloud-costs-report.mjs';
+                 const before = ${JSON.stringify(before)};
+                 console.log(settled({ A: before }, { A: { ...before, ...${JSON.stringify(change)} } }));`);
+        expect(
+            settledAfter({
+                httpRequests: 466,
+                wsMessages: 9,
+                durationGbSeconds: 3.146709632
+            })
+        ).toBe(true);
+        expect(settledAfter({ httpRequests: 490 })).toBe(false);
+        expect(settledAfter({ rowsRead: 2034 })).toBe(false);
+        expect(settledAfter({ durationGbSeconds: 3.15 })).toBe(false);
+    });
+
     test('divides by edits, hours and openings, and refuses a short run', () => {
         const workerRequests = { total: 50, preflights: 5, byType: {} };
         const fonts = [

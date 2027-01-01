@@ -86,6 +86,24 @@ function complete(run, billedByAsset) {
     });
 }
 
+/**
+ * Cloudflare estimates requests and messages from a sample, and two readings of
+ * the same minutes differed by up to 1.5 %. Everything else is counted, and
+ * equal once it has all arrived.
+ */
+const SAMPLED = { httpRequests: 0.03, wsMessages: 0.03 };
+
+export function settled(before, after) {
+    return Object.keys(after).every((assetId) =>
+        Object.entries(after[assetId]).every(([name, value]) => {
+            const change = Math.abs(value - before[assetId][name]);
+            return name in SAMPLED
+                ? change <= Math.max(2, value * SAMPLED[name])
+                : change <= value * 1e-9;
+        })
+    );
+}
+
 async function main() {
     const { values, positionals } = parseArgs({
         allowPositionals: true,
@@ -115,13 +133,12 @@ async function main() {
                 ])
             )
         );
-    // The figures arrive some minutes late. They are final once two readings
-    // three minutes apart agree.
+    // The figures arrive some minutes late.
     let billed = await read();
     for (let tries = 0; ; tries += 1) {
         await new Promise((resolve) => setTimeout(resolve, 180_000));
         const again = await read();
-        const same = JSON.stringify(again) === JSON.stringify(billed);
+        const same = settled(billed, again);
         billed = again;
         if (same && complete(run, billed)) break;
         if (tries === 8) {
