@@ -1226,16 +1226,20 @@ export class OpenedFont {
     ): Promise<void> {
         if (state.format !== 'glyphspackage') return;
         const replaced: string[] = [];
-        for (const path of state.unread.files)
-            if (
-                entries.files[path] !== undefined &&
-                // Someone may have moved it away in the meantime.
-                (await readSourceFileOrNull(
-                    this.sourcePlugin,
-                    joinSourcePath(root, path)
-                ))
-            )
-                replaced.push(path);
+        for (const path of state.unread.files) {
+            const text = entries.files[path];
+            if (text === undefined) continue;
+            // Someone may have moved it away in the meantime.
+            const bytes = await readSourceFileOrNull(
+                this.sourcePlugin,
+                joinSourcePath(root, path)
+            );
+            if (!bytes) continue;
+            // A save that was interrupted has written the same file already.
+            if (new TextDecoder().decode(bytes) === text)
+                state.record(path, text);
+            else replaced.push(path);
+        }
         if (replaced.length === 0) return;
         const isOne = replaced.length === 1;
         const shown = replaced.slice(0, 5).join(', ');

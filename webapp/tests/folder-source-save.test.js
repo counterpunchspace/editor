@@ -410,6 +410,8 @@ describe('saving folder sources file by file', () => {
         const root = `/fonts/${name}`;
         const tree = loadExampleTree(name, root);
         const orphan = `${root}/glyphs/orphan.glyph`;
+        const list = `${root}/order.plist`;
+        const originalList = tree.get(list);
         tree.set(orphan, new TextEncoder().encode('{ damaged'));
         const { font, files, writes, deletions, plugin } =
             await openFolderFiles(name, 'glyphspackage', root, tree);
@@ -437,6 +439,24 @@ describe('saving folder sources file by file', () => {
         expect(text(orphan)).toContain('glyphname = orphan;');
         expect(text(`${root}/order.plist`)).toContain('orphan');
         expect(font.documentState.isUnsaved).toBe(false);
+
+        // A save that stopped before the glyph list has written the file
+        // already. Saving again completes it, and later edits are saved.
+        files.set(list, originalList);
+        font.folderSource = (
+            await readFolderSource(plugin.getAdapter(), root, 'glyphspackage')
+        ).state;
+        expect(font.folderSource.unread.files).toEqual(['glyphs/orphan.glyph']);
+        font.documentState.changes.requireFullSave();
+        font.documentState.noteChange();
+        await font.save();
+        expect(text(list)).toContain('orphan');
+        const added = glyphs.find((g) => g.name === 'orphan');
+        added.layers[0].width = 1234;
+        font.documentState.changes.requireFullSave();
+        font.documentState.noteChange();
+        await font.save();
+        expect(text(orphan)).toContain('width = 1234;');
     });
 
     test('CW-43: included files next to a UFO are read and never written', async () => {
