@@ -26,6 +26,14 @@ function makeJwt(payload) {
     return `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64(payload)}.sig`;
 }
 
+// An open hashes what it got in another thread, which fake timers don’t move.
+const { setTimeout: realTimeout } = globalThis;
+async function settled(isDone) {
+    for (let i = 0; i < 500 && !isDone(); i += 1) {
+        await new Promise((resolve) => realTimeout(resolve, 10));
+    }
+}
+
 describe('Cycle 80 cloud/collab audit fixes (CL-1)', () => {
     let origCrypto;
 
@@ -136,9 +144,7 @@ describe('Cycle 80 cloud/collab audit fixes (CL-1)', () => {
 
             // Trigger the first scheduled retry (1000ms base delay).
             await jest.advanceTimersByTimeAsync(1100);
-            for (let i = 0; i < 6; i += 1) {
-                await Promise.resolve();
-            }
+            await settled(() => plugin.openAssetState.attempt === 2);
 
             expect(plugin._attachLiveSession).toHaveBeenCalledTimes(1);
             expect(plugin.openAssetState.kind).toBe('retry-scheduled');
@@ -178,9 +184,11 @@ describe('Cycle 80 cloud/collab audit fixes (CL-1)', () => {
             await plugin._openAssetInternal('asset-cl1-bg', {
                 awaitLiveBridge: false
             });
-            for (let i = 0; i < 10; i += 1) {
-                await Promise.resolve();
-            }
+            await settled(
+                () =>
+                    plugin._handleBackgroundBridgeBootstrapFailure.mock.calls
+                        .length > 0
+            );
             expect(
                 plugin._handleBackgroundBridgeBootstrapFailure
             ).toHaveBeenCalledTimes(1);
