@@ -79,11 +79,14 @@ test('a font saved before room layout 2 moves to its rooms when the owner opens 
             runId,
             `Fustat-layout-${runId}`,
             {
-                // Save the way editors before room layout 2 did.
+                // Save the way editors before room layout 2 did. The first
+                // save builds its rooms on a detached copy of the engine, so
+                // the override goes on the class.
                 beforeSave: (page) =>
                     page.evaluate(() => {
-                        (window as any).patchSyncEngine.adoptRoomLayout = () =>
-                            false;
+                        Object.getPrototypeOf(
+                            (window as any).patchSyncEngine
+                        ).adoptRoomLayout = () => false;
                     })
             }
         );
@@ -515,15 +518,24 @@ test('collaborators converge on every layout 2 room, across rooms and through a 
             {
                 beforeSave: async (page) => {
                     // Several catalog and kerning rooms, as large fonts get.
-                    // The refused save below already moves this window to
-                    // the layout; the later save keeps it.
+                    // A save adopts the layout on a detached copy of this
+                    // window's engine first, so this changes the class.
                     // A layout this large for Fustat would shrink when the
                     // owner opens the font; this window keeps it.
                     await page.evaluate((layout) => {
                         const engine = (window as any).patchSyncEngine;
-                        const adopt = engine.adoptRoomLayout.bind(engine);
-                        engine.adoptRoomLayout = (chosen: any, options: any) =>
-                            adopt({ ...chosen, ...layout }, options);
+                        const engines = Object.getPrototypeOf(engine);
+                        const adopt = engines.adoptRoomLayout;
+                        engines.adoptRoomLayout = function (
+                            chosen: any,
+                            options: any
+                        ) {
+                            return adopt.call(
+                                this,
+                                { ...chosen, ...layout },
+                                options
+                            );
+                        };
                         engine.roomLayoutFill = () => null;
                     }, FORCED_LAYOUT);
                     // A part over the cloud's 5 MiB room limit: the upload
