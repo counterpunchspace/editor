@@ -144,16 +144,15 @@ const valueIn = (value: unknown, key: string | number): unknown =>
           : undefined;
 
 /** `value` after a write below it; what isn’t written is shared. */
-export function writtenIn(
+function writtenIn(
     value: unknown,
     [key, ...rest]: EntryPath,
     write: ItemWrite,
     written: unknown
 ): unknown {
     if (key === undefined) return write === 'delete' ? undefined : written;
-    // A list that was empty may not be stored.
-    if (Array.isArray(value) || (!value && typeof key === 'number')) {
-        const list: unknown[] = Array.isArray(value) ? [...value] : [];
+    if (Array.isArray(value)) {
+        const list: unknown[] = [...value];
         const place = Number(key);
         if (rest.length)
             list[place] = writtenIn(list[place], rest, write, written);

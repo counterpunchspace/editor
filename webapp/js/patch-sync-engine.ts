@@ -556,10 +556,20 @@ export type HistoryCorrection = {
         | 'path'
         | 'itemIds'
         | 'documentId'
+        | 'oldValue'
+        | 'newValue'
         | 'replayOldValue'
         | 'replayNewValue'
         | 'replayLimit'
     >[];
+};
+const NO_VALUES: Partial<ChangeLogEntry> = {
+    itemIds: undefined,
+    oldValue: undefined,
+    newValue: undefined,
+    replayOldValue: undefined,
+    replayNewValue: undefined,
+    replayLimit: undefined
 };
 const entryKey = ({ op, path }: Pick<ChangeLogEntry, 'op' | 'path'>): string =>
     `${op} ${path}`;
@@ -16286,7 +16296,7 @@ export class PatchSyncEngine {
         const edit = entries.filter(
             ({ historyAction }) => historyAction === 'change'
         );
-        const groups = this._historyGroupsWithContents(
+        const groups = this._historyGroupsOfWholes(
             this._historyGroupsNearCollaborators(
                 edit,
                 documentId,
@@ -16305,12 +16315,12 @@ export class PatchSyncEngine {
             const readAfter = this._historyValueReader();
             let isCorrected = false;
             for (const { group, indices, before } of groups) {
-                const { path, part, hasContents } = group;
+                const { path, part, isMadeOrDeleted } = group;
                 const after = readAfter(group);
                 const own = indices.map((index) => filled[index]);
                 const said = this._comparedEntries(own);
                 if (
-                    hasContents
+                    isMadeOrDeleted
                         ? isWhatEditSays(
                               said,
                               path.length,
@@ -16338,22 +16348,22 @@ export class PatchSyncEngine {
                     continue;
                 }
                 for (const index of indices) result[index] = null;
-                // One entry stands for all of a drawing and its contents.
-                const first = hasContents
-                    ? own[
-                          said.findIndex((at) => at.path.length === path.length)
-                      ]
-                    : own[0];
-                const op = !hasContents
-                    ? first.op
+                const op = !isMadeOrDeleted
+                    ? own[0].op
                     : before === undefined
                       ? 'add'
                       : after === undefined
                         ? 'remove'
                         : 'set';
+                // One entry stands for a whole drawing and all in it.
+                const first = isMadeOrDeleted
+                    ? own[
+                          said.findIndex((at) => at.path.length === path.length)
+                      ]
+                    : own[0];
                 // A drawing’s entry may name only some of its fields.
                 const names =
-                    !hasContents &&
+                    !isMadeOrDeleted &&
                     this._isDrawingRootPath(path) &&
                     op === 'set'
                         ? said.flatMap(({ oldValue, newValue }) =>
@@ -16374,6 +16384,28 @@ export class PatchSyncEngine {
                             : value
                     )
                 );
+                const [removal, addition] = (['remove', 'add'] as const).map(
+                    (kind) =>
+                        own.find(
+                            (entry, at) =>
+                                entry.op === kind &&
+                                said[at].path.length === path.length
+                        )
+                );
+                if (op === 'set' && removal && addition) {
+                    // Made anew: a field that only the old one had is gone.
+                    result[indices[0]] = {
+                        ...removal,
+                        replayOldValue: was,
+                        replayNewValue: undefined
+                    };
+                    result[indices[1]] = {
+                        ...addition,
+                        replayOldValue: undefined,
+                        replayNewValue: is
+                    };
+                    continue;
+                }
                 result[indices[0]] = {
                     ...first,
                     op,
@@ -16426,6 +16458,8 @@ export class PatchSyncEngine {
                 path: entry.path,
                 itemIds: entry.itemIds,
                 documentId: entry.documentId,
+                oldValue: entry.oldValue,
+                newValue: entry.newValue,
                 replayOldValue: entry.replayOldValue,
                 replayNewValue: entry.replayNewValue,
                 replayLimit: entry.replayLimit
@@ -16457,7 +16491,12 @@ export class PatchSyncEngine {
             const index = indices[at];
             const held = this._changeLog[index];
             const corrected = compactChangeLogEntryForStorage(
-                normalizeChangeLogEntry({ ...held, ...entry })
+                normalizeChangeLogEntry({
+                    ...held,
+                    // A message leaves out what is undefined.
+                    ...NO_VALUES,
+                    ...entry
+                })
             );
             this._changeLogApproxBytes +=
                 getChangeLogEntryApproxBytes(corrected) -
@@ -16483,16 +16522,25 @@ export class PatchSyncEngine {
         ].join('\0');
         if (this._relayedStep?.key === key) return this._relayedStep.entries;
         // Automatic composites follow their bases.
-        const edit = this._changeLog.filter(
+        const all = this._changeLog.filter(
             (entry) =>
                 entry.historyItemId === targetHistoryItemId &&
-                entry.historyAction === 'change' &&
-                !isDerivedDrawingChangePath(
-                    entry.path,
-                    entry.originatingGlyphName
-                )
+                entry.historyAction === 'change'
         );
-        const renames = this._collectGlyphRenamesFromEntries(edit);
+        const renames = this._collectGlyphRenamesFromEntries(all);
+        const isDerived = (entry: ChangeLogEntry): boolean =>
+            isDerivedDrawingChangePath(entry.path, entry.originatingGlyphName);
+        // An edited glyph can have another name in the entries after a rename.
+        const own = new Set(
+            all
+                .filter((entry) => !isDerived(entry))
+                .map((entry) => this._documentIdForHistoryEntry(entry, renames))
+        );
+        const edit = all.filter(
+            (entry) =>
+                !isDerived(entry) ||
+                own.has(this._documentIdForHistoryEntry(entry, renames))
+        );
         const entries = new Map<string, ChangeLogEntry[]>();
         for (const entry of edit) {
             const documentId = this._documentIdForHistoryEntry(entry, renames);
@@ -16505,14 +16553,15 @@ export class PatchSyncEngine {
     }
     /**
      * `groups` of one glyph’s entries, with one group for each glyph or
-     * drawing that their edit made or deleted and also changed: no single
-     * entry says what that held, nor is a part of it there on both sides.
+     * drawing that their edit made or deleted, and all it did in there: no
+     * single entry says what that held, nor is a part of it there on both
+     * sides.
      */
-    private _historyGroupsWithContents(
+    private _historyGroupsOfWholes(
         groups: HistoryGroup[],
         edit: ChangeLogEntry[],
         documentId: string
-    ): (HistoryGroup & { hasContents?: boolean })[] {
+    ): (HistoryGroup & { isMadeOrDeleted?: boolean })[] {
         const below = ({ path }: HistoryGroup, root: HistoryGroup): boolean =>
             path.length > root.path.length &&
             // The glyph can have another name in each entry.
@@ -16544,12 +16593,11 @@ export class PatchSyncEngine {
                         .filter((group) => below(group, root))
                         .flatMap(({ entries }) => entries)
                 );
-                if (!contents.size) return root;
                 const entries = new Set([...root.entries, ...contents]);
                 return {
                     ...root,
                     entries: edit.filter((entry) => entries.has(entry)),
-                    hasContents: true
+                    isMadeOrDeleted: true
                 };
             })
         ];
@@ -16572,7 +16620,7 @@ export class PatchSyncEngine {
             return null;
         const read = this._historyValueReader();
         const edit = this._relayedStepEntries(step).get(documentId) ?? [];
-        const watched = this._historyGroupsWithContents(
+        const watched = this._historyGroupsOfWholes(
             this._historyGroupsNearCollaborators(edit, documentId),
             edit,
             documentId
@@ -16586,10 +16634,10 @@ export class PatchSyncEngine {
             const readAfter = this._historyValueReader();
             const unknown = new Set<ChangeLogEntry>();
             for (const { group, before } of watched) {
-                const { part, entries, path, hasContents } = group;
+                const { part, entries, path, isMadeOrDeleted } = group;
                 const said = this._comparedEntries(entries);
                 const after = readAfter(group);
-                if (hasContents) {
+                if (isMadeOrDeleted) {
                     if (
                         !isWhatEditSays(
                             said,

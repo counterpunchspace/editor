@@ -5,7 +5,7 @@
  * carry can be others than the ones the step met here.
  */
 import type { ChangeLogEntry } from './change-log';
-import { writtenIn, type EntryPath, type ItemIds } from './history-items';
+import type { EntryPath, ItemIds } from './history-items';
 import { PEN_POINTS_KEY } from './path-stroke';
 import { isPenPointAt, penPointKeyWith, penPointKeys } from './pen-point-keys';
 import { isRecord } from './type-guards';
@@ -229,23 +229,86 @@ const withDrawingsById = (value: unknown): unknown =>
           }
         : value;
 
-/** A drawing after its node `id` moved to `position` (“x y”). */
-function withNodeAt(drawing: unknown, id: string, position: unknown): unknown {
-    if (!isRecord(drawing) || !isItemList(drawing.shapes)) return drawing;
-    const [x, y] = String(position).split(' ').map(Number);
-    return {
-        ...drawing,
-        shapes: drawing.shapes.map((shape) =>
-            isItemList(shape.nodes)
-                ? {
-                      ...shape,
-                      nodes: shape.nodes.map((node) =>
-                          node.id === id ? { ...node, x, y } : node
-                      )
-                  }
-                : shape
-        )
-    };
+const copyOf = (value: unknown): unknown =>
+    Array.isArray(value)
+        ? value.map(copyOf)
+        : isRecord(value)
+          ? Object.fromEntries(
+                Object.entries(value).map(([key, held]) => [key, copyOf(held)])
+            )
+          : value;
+
+/** A glyph or drawing that an edit’s entries are written into, in place. */
+class EditedValue {
+    value: unknown;
+    /** The nodes of each drawing by id, until its shapes are written. */
+    private _nodes = new Map<string, Map<string, Record<string, unknown>>>();
+
+    writeWhole(written: unknown, isPart: boolean): void {
+        const whole = withDrawingsById(copyOf(written));
+        this.value =
+            isPart && isRecord(this.value) && isRecord(whole)
+                ? { ...this.value, ...whole }
+                : whole;
+        this._nodes.clear();
+    }
+    /** `written` undefined takes out what is at `path`. */
+    write(path: EntryPath, written: unknown, isInserted: boolean): void {
+        const positions = path.indexOf('nodePositionsById');
+        if (positions >= 0) {
+            this._moveNode(
+                path.slice(0, positions),
+                String(path[positions + 1]),
+                String(written)
+            );
+            return;
+        }
+        this._nodes.clear();
+        const last = path[path.length - 1];
+        const parent = this._at(path.slice(0, -1), last);
+        if (Array.isArray(parent))
+            parent.splice(
+                Number(last),
+                isInserted && written !== undefined ? 0 : 1,
+                ...(written === undefined ? [] : [copyOf(written)])
+            );
+        else if (isRecord(parent)) {
+            if (written === undefined) delete parent[last];
+            else parent[last] = copyOf(written);
+        }
+    }
+    /** What `path` leads to, made where it isn’t there; `next` is a key in it. */
+    private _at(path: EntryPath, next: string | number): unknown {
+        let value = this.value;
+        for (const [index, key] of path.entries()) {
+            if (!isRecord(value) && !Array.isArray(value)) return undefined;
+            const held = (value as Record<string | number, unknown>)[key];
+            if (held === undefined || held === null)
+                (value as Record<string | number, unknown>)[key] =
+                    typeof (path[index + 1] ?? next) === 'number' ? [] : {};
+            value = (value as Record<string | number, unknown>)[key];
+        }
+        return value;
+    }
+    private _moveNode(
+        drawingPath: EntryPath,
+        id: string,
+        position: string
+    ): void {
+        const key = drawingPath.join('\0');
+        let nodes = this._nodes.get(key);
+        if (!nodes) {
+            const drawing = this._at(drawingPath, 'shapes');
+            nodes = new Map();
+            const shapes = isRecord(drawing) ? drawing.shapes : null;
+            for (const shape of isItemList(shapes) ? shapes : [])
+                for (const node of isItemList(shape.nodes) ? shape.nodes : [])
+                    nodes.set(idOf(node), node);
+            this._nodes.set(key, nodes);
+        }
+        const node = nodes.get(id);
+        if (node) [node.x, node.y] = position.split(' ').map(Number);
+    }
 }
 
 /**
@@ -259,52 +322,38 @@ function settledValue(
     side: 'start' | 'end'
 ): unknown {
     const isEnd = side === 'end';
-    let value: unknown;
+    const edited = new EditedValue();
     for (const { entry, path, oldValue, newValue } of isEnd
         ? entries
         : [...entries].reverse()) {
         const written = isEnd ? newValue : oldValue;
         const at = path.slice(rootLength);
-        if (!at.length) {
-            const whole = withDrawingsById(written);
-            // An entry that sets one may name only some of its fields.
-            value =
-                entry.op === 'set' && isRecord(value) && isRecord(whole)
-                    ? { ...value, ...whole }
-                    : whole;
-        } else if (isRecord(value)) {
-            const node = at.indexOf('nodePositionsById');
-            if (node >= 0) {
-                const drawingPath = at.slice(0, node);
-                const drawing = drawingPath.reduce<unknown>(
-                    (held, key) => (isRecord(held) ? held[key] : undefined),
-                    value
-                );
-                value = writtenIn(
-                    value,
-                    drawingPath,
-                    'set',
-                    withNodeAt(drawing, String(at[node + 1]), written)
-                );
-            } else
-                value = writtenIn(
-                    value,
-                    at,
-                    written === undefined
-                        ? 'delete'
-                        : entry.op === 'set'
-                          ? 'set'
-                          : 'insert',
-                    written
-                );
-        }
+        // An entry that sets a drawing may name only some of its fields.
+        if (!at.length) edited.writeWhole(written, entry.op === 'set');
+        else if (isRecord(edited.value))
+            edited.write(at, written, entry.op !== 'set');
     }
-    return value;
+    return edited.value;
+}
+
+/** Whether two whole glyphs or drawings have the same in every field. */
+function isSameWhole(left: unknown, right: unknown): boolean {
+    if (isRecord(left) !== isRecord(right)) return false;
+    const [one, other] = [left, right].map((value) =>
+        fieldsOf('', withDrawingsById(value))
+    );
+    return [...new Set([...one.keys(), ...other.keys()])].every((name) => {
+        const [a, b] = [one.get(name), other.get(name)];
+        if (name.endsWith(IDS)) return !a || !b || a === b;
+        // An empty list may not be stored.
+        return name.endsWith('#') ? (a ?? 0) === (b ?? 0) : isSame(a, b);
+    });
 }
 
 /**
  * True when a glyph or drawing that an edit made or deleted was `before` and
- * is `after` an undo or redo of it as all of the edit’s entries in it say.
+ * is `after` an undo or redo of it just as all of the edit’s entries in it
+ * say. Undo and redo write all of it, so whatever else is there counts.
  * `rootLength` is the length of its path.
  */
 export function isWhatEditSays(
@@ -314,31 +363,10 @@ export function isWhatEditSays(
     before: unknown,
     after: unknown
 ): boolean {
-    const [start, end] = (['start', 'end'] as const).map((side) =>
-        settledValue(entries, rootLength, side)
-    );
-    const [{ entry, path }] = entries;
-    const whole = [
-        {
-            entry,
-            path: path.slice(0, rootLength),
-            oldValue: start,
-            newValue: end
-        }
-    ];
+    const [start, end] =
+        direction === 'undo' ? [after, before] : [before, after];
     return (
-        direction === 'undo'
-            ? ([
-                  ['end', end, before],
-                  ['start', start, after]
-              ] as const)
-            : ([
-                  ['start', start, before],
-                  ['end', end, after]
-              ] as const)
-    ).every(
-        ([side, said, held]) =>
-            isRecord(said) === isRecord(held) &&
-            holdsChangedFields(whole, side, withDrawingsById(held))
+        isSameWhole(settledValue(entries, rootLength, 'start'), start) &&
+        isSameWhole(settledValue(entries, rootLength, 'end'), end)
     );
 }
