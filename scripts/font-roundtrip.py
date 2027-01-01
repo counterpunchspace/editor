@@ -364,9 +364,12 @@ def drawing_values(drawing, stations, backgrounds):
     """What a drawing shows and where it belongs, from Babelfont JSON."""
     master = drawing.get("master") or {}
     kind, station = master.get("type", "FreeFloating"), master.get("master")
-    if station and drawing.get("id") == station:
+    if station and drawing.get("id") == station and not drawing.get("name"):
         # Glyphs knows a station's own drawing by its id, whatever else it says.
         kind = "DefaultForMaster"
+    if station is not None and station not in stations:
+        # Of a station that is gone. It comes back as an extra one of the first.
+        kind, station = "AssociatedWithMaster", next(iter(stations))
     extra = kind != "DefaultForMaster"
     out = {
         "kind": kind,
@@ -379,7 +382,8 @@ def drawing_values(drawing, stations, backgrounds):
         "guides": [guide_line(guide["pos"]) for guide in drawing.get("guides", [])],
     }
     attributes = (drawing.get("format_specific") or {}).get("com.schriftgestalt.Glyphs.attr") or {}
-    out["axis range"] = attributes.get("axisRules") or []
+    rules = attributes.get("axisRules") or []
+    out["axis range"] = rules if any(rules) else []
     # A UFO has the paths and the components of a drawing in two lists.
     out["paths"], out["components"] = [], []
     for shape in drawing.get("shapes", []):
