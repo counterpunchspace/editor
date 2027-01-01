@@ -5,7 +5,7 @@
  * carry can be others than the ones the step met here.
  */
 import type { ChangeLogEntry } from './change-log';
-import type { EntryPath, ItemIds } from './history-items';
+import { writtenIn, type EntryPath, type ItemIds } from './history-items';
 import { PEN_POINTS_KEY } from './path-stroke';
 import { isPenPointAt, penPointKeyWith, penPointKeys } from './pen-point-keys';
 import { isRecord } from './type-guards';
@@ -215,5 +215,130 @@ export function holdsSame(left: unknown, right: unknown): boolean {
     const [one, other] = [left, right].map((value) => fieldsOf('', value));
     return [...one.keys(), ...other.keys()].every((name) =>
         isSame(one.get(name), other.get(name))
+    );
+}
+
+/** A glyph’s drawings by id: their order says nothing. */
+const withDrawingsById = (value: unknown): unknown =>
+    isRecord(value) && isItemList(value.layers)
+        ? {
+              ...value,
+              layers: Object.fromEntries(
+                  value.layers.map((drawing) => [idOf(drawing), drawing])
+              )
+          }
+        : value;
+
+/** A drawing after its node `id` moved to `position` (“x y”). */
+function withNodeAt(drawing: unknown, id: string, position: unknown): unknown {
+    if (!isRecord(drawing) || !isItemList(drawing.shapes)) return drawing;
+    const [x, y] = String(position).split(' ').map(Number);
+    return {
+        ...drawing,
+        shapes: drawing.shapes.map((shape) =>
+            isItemList(shape.nodes)
+                ? {
+                      ...shape,
+                      nodes: shape.nodes.map((node) =>
+                          node.id === id ? { ...node, x, y } : node
+                      )
+                  }
+                : shape
+        )
+    };
+}
+
+/**
+ * What one edit left of a glyph or drawing it made or deleted (`side` end),
+ * or found of it (start). The edit’s entries say it only together: one makes
+ * the drawing, the next ones fill it.
+ */
+function settledValue(
+    entries: ComparedEntry[],
+    rootLength: number,
+    side: 'start' | 'end'
+): unknown {
+    const isEnd = side === 'end';
+    let value: unknown;
+    for (const { entry, path, oldValue, newValue } of isEnd
+        ? entries
+        : [...entries].reverse()) {
+        const written = isEnd ? newValue : oldValue;
+        const at = path.slice(rootLength);
+        if (!at.length) {
+            const whole = withDrawingsById(written);
+            // An entry that sets one may name only some of its fields.
+            value =
+                entry.op === 'set' && isRecord(value) && isRecord(whole)
+                    ? { ...value, ...whole }
+                    : whole;
+        } else if (isRecord(value)) {
+            const node = at.indexOf('nodePositionsById');
+            if (node >= 0) {
+                const drawingPath = at.slice(0, node);
+                const drawing = drawingPath.reduce<unknown>(
+                    (held, key) => (isRecord(held) ? held[key] : undefined),
+                    value
+                );
+                value = writtenIn(
+                    value,
+                    drawingPath,
+                    'set',
+                    withNodeAt(drawing, String(at[node + 1]), written)
+                );
+            } else
+                value = writtenIn(
+                    value,
+                    at,
+                    written === undefined
+                        ? 'delete'
+                        : entry.op === 'set'
+                          ? 'set'
+                          : 'insert',
+                    written
+                );
+        }
+    }
+    return value;
+}
+
+/**
+ * True when a glyph or drawing that an edit made or deleted was `before` and
+ * is `after` an undo or redo of it as all of the edit’s entries in it say.
+ * `rootLength` is the length of its path.
+ */
+export function isWhatEditSays(
+    entries: ComparedEntry[],
+    rootLength: number,
+    direction: 'undo' | 'redo',
+    before: unknown,
+    after: unknown
+): boolean {
+    const [start, end] = (['start', 'end'] as const).map((side) =>
+        settledValue(entries, rootLength, side)
+    );
+    const [{ entry, path }] = entries;
+    const whole = [
+        {
+            entry,
+            path: path.slice(0, rootLength),
+            oldValue: start,
+            newValue: end
+        }
+    ];
+    return (
+        direction === 'undo'
+            ? ([
+                  ['end', end, before],
+                  ['start', start, after]
+              ] as const)
+            : ([
+                  ['start', start, before],
+                  ['end', end, after]
+              ] as const)
+    ).every(
+        ([side, said, held]) =>
+            isRecord(said) === isRecord(held) &&
+            holdsChangedFields(whole, side, withDrawingsById(held))
     );
 }

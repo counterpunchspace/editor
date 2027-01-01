@@ -246,6 +246,7 @@ import {
     drawingPart,
     holdsSame,
     holdsChangedFields,
+    isWhatEditSays,
     isWhatEntriesSay,
     type ComparedEntry
 } from './history-comparison';
@@ -16282,10 +16283,17 @@ export class PatchSyncEngine {
     ): ((filled: ChangeLogEntry[]) => ChangeLogEntry[]) | null {
         const read = this._historyValueReader();
         const places = new Map(entries.map((entry, index) => [entry, index]));
-        const groups = this._historyGroupsNearCollaborators(
-            entries.filter(({ historyAction }) => historyAction === 'change'),
-            documentId,
-            this.isEmptyGlyphDocument(documentId)
+        const edit = entries.filter(
+            ({ historyAction }) => historyAction === 'change'
+        );
+        const groups = this._historyGroupsWithContents(
+            this._historyGroupsNearCollaborators(
+                edit,
+                documentId,
+                this.isEmptyGlyphDocument(documentId)
+            ),
+            edit,
+            documentId
         ).map((group) => ({
             group,
             indices: group.entries.map((entry) => places.get(entry)!),
@@ -16297,13 +16305,21 @@ export class PatchSyncEngine {
             const readAfter = this._historyValueReader();
             let isCorrected = false;
             for (const { group, indices, before } of groups) {
-                const { path, part } = group;
+                const { path, part, hasContents } = group;
                 const after = readAfter(group);
                 const own = indices.map((index) => filled[index]);
                 const said = this._comparedEntries(own);
                 if (
-                    isWhatEntriesSay(said, part, 'start', before) &&
-                    isWhatEntriesSay(said, part, 'end', after)
+                    hasContents
+                        ? isWhatEditSays(
+                              said,
+                              path.length,
+                              'redo',
+                              before,
+                              after
+                          )
+                        : isWhatEntriesSay(said, part, 'start', before) &&
+                          isWhatEntriesSay(said, part, 'end', after)
                 )
                     continue;
                 isCorrected = true;
@@ -16322,10 +16338,24 @@ export class PatchSyncEngine {
                     continue;
                 }
                 for (const index of indices) result[index] = null;
-                const [first] = own;
+                // One entry stands for all of a drawing and its contents.
+                const first = hasContents
+                    ? own[
+                          said.findIndex((at) => at.path.length === path.length)
+                      ]
+                    : own[0];
+                const op = !hasContents
+                    ? first.op
+                    : before === undefined
+                      ? 'add'
+                      : after === undefined
+                        ? 'remove'
+                        : 'set';
                 // A drawing’s entry may name only some of its fields.
                 const names =
-                    this._isDrawingRootPath(path) && first.op === 'set'
+                    !hasContents &&
+                    this._isDrawingRootPath(path) &&
+                    op === 'set'
                         ? said.flatMap(({ oldValue, newValue }) =>
                               Object.keys({
                                   ...(isPlainRecord(oldValue) ? oldValue : {}),
@@ -16346,6 +16376,7 @@ export class PatchSyncEngine {
                 );
                 result[indices[0]] = {
                     ...first,
+                    op,
                     ...(part === null
                         ? {}
                         : {
@@ -16473,6 +16504,57 @@ export class PatchSyncEngine {
         return entries;
     }
     /**
+     * `groups` of one glyph’s entries, with one group for each glyph or
+     * drawing that their edit made or deleted and also changed: no single
+     * entry says what that held, nor is a part of it there on both sides.
+     */
+    private _historyGroupsWithContents(
+        groups: HistoryGroup[],
+        edit: ChangeLogEntry[],
+        documentId: string
+    ): (HistoryGroup & { hasContents?: boolean })[] {
+        const below = ({ path }: HistoryGroup, root: HistoryGroup): boolean =>
+            path.length > root.path.length &&
+            // The glyph can have another name in each entry.
+            root.path.slice(2).every((key, at) => path[at + 2] === key);
+        const roots = groups.filter(
+            ({ path, entries }) =>
+                (this._isGlyphRootPath(path) ||
+                    this._isDrawingRootPath(path)) &&
+                entries.some(({ op }) => op !== 'set')
+        );
+        const outer = roots.filter(
+            (group) => !roots.some((root) => below(group, root))
+        );
+        if (!outer.length) return groups;
+        const all = this._historyGroupsNearCollaborators(
+            edit,
+            documentId,
+            true
+        );
+        return [
+            ...groups.filter(
+                (group) =>
+                    !outer.includes(group) &&
+                    !outer.some((root) => below(group, root))
+            ),
+            ...outer.map((root) => {
+                const contents = new Set(
+                    all
+                        .filter((group) => below(group, root))
+                        .flatMap(({ entries }) => entries)
+                );
+                if (!contents.size) return root;
+                const entries = new Set([...root.entries, ...contents]);
+                return {
+                    ...root,
+                    entries: edit.filter((entry) => entries.has(entry)),
+                    hasContents: true
+                };
+            })
+        ];
+    }
+    /**
      * Any window calls this before it applies an undo or redo of another
      * window of this user; what it returns, after. Where the step met a
      * collaborator’s change that window didn’t know, the edit’s entries no
@@ -16489,8 +16571,10 @@ export class PatchSyncEngine {
         if (direction === 'change' || !this._collaboratorTouches.length)
             return null;
         const read = this._historyValueReader();
-        const watched = this._historyGroupsNearCollaborators(
-            this._relayedStepEntries(step).get(documentId) ?? [],
+        const edit = this._relayedStepEntries(step).get(documentId) ?? [];
+        const watched = this._historyGroupsWithContents(
+            this._historyGroupsNearCollaborators(edit, documentId),
+            edit,
             documentId
         ).map((group) => ({ group, before: read(group) }));
         if (!watched.length) return null;
@@ -16502,9 +16586,22 @@ export class PatchSyncEngine {
             const readAfter = this._historyValueReader();
             const unknown = new Set<ChangeLogEntry>();
             for (const { group, before } of watched) {
-                const { part, entries } = group;
+                const { part, entries, path, hasContents } = group;
                 const said = this._comparedEntries(entries);
                 const after = readAfter(group);
+                if (hasContents) {
+                    if (
+                        !isWhatEditSays(
+                            said,
+                            path.length,
+                            direction,
+                            before,
+                            after
+                        )
+                    )
+                        for (const entry of entries) unknown.add(entry);
+                    continue;
+                }
                 // A whole glyph, drawing or list: its entry may leave out
                 // what the documents add.
                 const isWhole =

@@ -2211,3 +2211,161 @@ describe('undo in main of a step of which one part waits', () => {
         expectOlderEditUndone(next);
     });
 });
+
+describe('an edit that makes or deletes a drawing and changes it', () => {
+    const glyph = (win) => win.model.findGlyph('A');
+    const fill = (drawing) => {
+        drawing.location = { wght: 650 };
+        drawing.width = 460;
+        const contour = drawing.addPath(true);
+        for (const at of [1, 3, 8]) contour.appendNode(at, 2 * at);
+        contour.nodes[1].x = 77;
+        drawing.addAnchor(5, 6, 'gone');
+        drawing.addAnchor(7, 8, 'new');
+        drawing.removeAnchor(0);
+        drawing.addComponent('b');
+    };
+    const EDITS = {
+        'makes a drawing and fills it': (win) =>
+            fill(glyph(win).addDrawing(450, { type: 'FreeFloating' })),
+        'changes a drawing and deletes it': (win) => {
+            path(drawingOf(win), 'q').nodes[1].x = 900;
+            drawingOf(win).width = 333;
+            glyph(win).removeDrawing(0);
+        },
+        'makes a drawing and deletes another': (win) => {
+            fill(glyph(win).addDrawing(450, { type: 'FreeFloating' }));
+            glyph(win).removeDrawing(0);
+        }
+    };
+    const ids = (win) =>
+        document(win)
+            .glyphs.find(({ name }) => name === 'A')
+            .layers.map(({ id }) => id);
+
+    /** A collaborator’s change of the glyph itself is near all of it. */
+    function openWithCategory() {
+        const windows = openThree();
+        const { main, linked, other } = windows;
+        edit(other, () => {
+            glyph(other).category = 'Mark';
+        });
+        const update = deliver(other, main);
+        receive(linked, update);
+        return windows;
+    }
+
+    describe.each(Object.keys(EDITS))('%s', (name) => {
+        test.each([
+            ['main', 'linked'],
+            ['linked', 'main']
+        ])('of %s: %s undoes it, and it can be redone', (owner, undoer) => {
+            const windows = openWithCategory();
+            const [own, its] = [windows[owner], windows[undoer]];
+            const [fromOwn, fromIts] =
+                owner === 'main'
+                    ? [FROM_MAIN, FROM_LINKED]
+                    : [FROM_LINKED, FROM_MAIN];
+            const before = document(own);
+            use(own);
+            edit(own, () => EDITS[name](own));
+            const edited = document(own);
+            expect(edited).not.toEqual(before);
+            deliver(own, its, fromOwn);
+            for (let round = 0; round < 2; round += 1) {
+                use(its);
+                expect(its.engine.undo()).not.toBeNull();
+                expect(document(its)).toEqual(before);
+                deliver(its, own, fromIts);
+                expect(document(own)).toEqual(before);
+                use(own);
+                expect(own.engine.redo()).not.toBeNull();
+                expect(document(own)).toEqual(edited);
+                deliver(own, its, fromOwn);
+                expect(document(its)).toEqual(edited);
+            }
+            expect([...own.problems, ...its.problems]).toEqual([]);
+        });
+    });
+
+    test.each([
+        ['width', (drawing) => (drawing.width = 999)],
+        ['contour', (drawing) => drawing.addPath(true).appendNode(50, 50)],
+        ['point', (drawing) => (drawing.paths[0].nodes[0].x = 555)]
+    ])(
+        'redo is refused where the undo took a collaborator’s %s',
+        (_name, change) => {
+            const { main, linked, other } = openWithCategory();
+            edit(main, () => EDITS['makes a drawing and fills it'](main));
+            const made = deliver(main, linked, FROM_MAIN);
+            receive(other, made);
+            const id = ids(main).find((at) => !['M1', 'M2'].includes(at));
+            edit(other, () => change(glyph(other).findDrawingById(id)));
+            deliver(other, main);
+            use(linked);
+            expect(linked.engine.undo()).not.toBeNull();
+            deliver(linked, main, FROM_LINKED);
+            expect(ids(main)).not.toContain(id);
+            use(main);
+            expect(main.engine.redo()).toBeNull();
+            expect(main.problems).toEqual([BLOCKED]);
+        }
+    );
+
+    test('main’s undo brings back what a collaborator changed at the same time', () => {
+        const { main, linked, other } = openWithCategory();
+        edit(other, () => (path(drawingOf(other), 'p').nodes[0].x = -40));
+        edit(linked, () => EDITS['changes a drawing and deletes it'](linked));
+        deliver(other, main);
+        const before = document(main);
+        const sent = deliver(linked, main, FROM_LINKED);
+        expect(ids(main)).not.toContain('M1');
+        receive(linked, []);
+        correct(main, linked);
+        use(main);
+        expect(main.engine.undo()).not.toBeNull();
+        expect(document(main)).toEqual(before);
+        expect(main.engine.redo()).not.toBeNull();
+        expect(ids(main)).not.toContain('M1');
+        expect(sent).toHaveLength(1);
+    });
+
+    test.each([
+        ['main', 'linked'],
+        ['linked', 'main']
+    ])(
+        'a glyph %s made and filled: %s undoes it, and it can be redone',
+        (owner, undoer) => {
+            const windows = openWithCategory();
+            const [own, its] = [windows[owner], windows[undoer]];
+            const [fromOwn, fromIts] =
+                owner === 'main'
+                    ? [FROM_MAIN, FROM_LINKED]
+                    : [FROM_LINKED, FROM_MAIN];
+            // As if the list of a collaborator’s changes was shortened.
+            for (const { engine } of [own, its])
+                engine._droppedCollaboratorTouchMaxSeq = -1;
+            const names = (win) => document(win).glyphs.map(({ name }) => name);
+            edit(own, () => {
+                const added = own.model.addGlyph('new');
+                fill(
+                    added.addDrawing(450, {
+                        type: 'DefaultForMaster',
+                        master: 'M1'
+                    })
+                );
+                added.category = 'Mark';
+            });
+            const edited = document(own);
+            deliver(own, its, fromOwn);
+            use(its);
+            expect(its.engine.undo()).not.toBeNull();
+            deliver(its, own, fromIts);
+            expect(names(own)).toEqual(['b', 'A']);
+            use(own);
+            expect(own.engine.redo()).not.toBeNull();
+            expect(document(own)).toEqual(edited);
+            expect([...own.problems, ...its.problems]).toEqual([]);
+        }
+    );
+});
