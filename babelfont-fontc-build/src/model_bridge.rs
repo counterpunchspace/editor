@@ -8117,7 +8117,9 @@ pub fn yjs_is_complete_document_state(update: InBytes, document_id: &str) -> boo
     counterpunch_core::update_integrity::is_complete_document_state_v1(&update, document_id)
 }
 
-#[cfg(test)]
+// Plain `#[test]`s: they run on the host only, where an update is a `Vec<u8>`.
+// On wasm32 it is a `Uint8Array`, and they don't compile.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod ct4_yrs_ref_tests {
     use super::*;
     use yrs::{ArrayPrelim, Map, MapPrelim, TextPrelim, Transact};

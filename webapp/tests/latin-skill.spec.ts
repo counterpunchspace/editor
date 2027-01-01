@@ -608,7 +608,9 @@ test('arabic add glyphs can stay empty or copy composition outlines', async ({
                 !message.includes('Failed to check auth status') &&
                 !message.includes('Failed to fetch') &&
                 !message.includes('/api/auth/me') &&
-                !message.includes('/api/plugins/catalog')
+                !message.includes('/api/plugins/catalog') &&
+                // Only a worktree has this file; 404 elsewhere.
+                !message.includes('/worktree-config.json')
         )
     ).toEqual([]);
 });
@@ -957,7 +959,9 @@ test('placeholder outlines follow harfbuzz pieces and stay out of the font', asy
                 !message.includes('Failed to check auth status') &&
                 !message.includes('Failed to fetch') &&
                 !message.includes('/api/auth/me') &&
-                !message.includes('/api/plugins/catalog')
+                !message.includes('/api/plugins/catalog') &&
+                // Only a worktree has this file; 404 elsewhere.
+                !message.includes('/worktree-config.json')
         )
     ).toEqual([]);
 });
