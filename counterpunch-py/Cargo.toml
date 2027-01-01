@@ -15,7 +15,7 @@ default = []
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
-babelfont = { git = "https://github.com/yanone/babelfont-rs", rev = "ab4dfc99bd32ff3abd3da19219065f1a1a398bb6" }
+babelfont = { git = "https://github.com/yanone/babelfont-rs", rev = "57119e5f9dc06a530de9afe3bd06ba3108fef56b" }
 counterpunch-core = { path = "../counterpunch-core", features = ["formats", "compiler", "shaping", "ydoc"] }
 indexmap = "2"
 pyo3 = { version = "0.23", features = ["abi3-py39"] }

@@ -10,7 +10,7 @@ crate-type = ["cdylib"]
 counterpunch-core = { path = "../counterpunch-core", features = ["compiler", "formats", "ydoc", "shaping"] }
 arc-swap = "1"
 # Git pin (not a sibling path) so CI can resolve without a local checkout.
-babelfont = { git = "https://github.com/yanone/babelfont-rs", rev = "ab4dfc99bd32ff3abd3da19219065f1a1a398bb6", features = ["fontir", "glyphs", "ufo", "fontlab", "fontforge", "ttf"] }
+babelfont = { git = "https://github.com/yanone/babelfont-rs", rev = "57119e5f9dc06a530de9afe3bd06ba3108fef56b", features = ["fontir", "glyphs", "ufo", "fontlab", "fontforge", "ttf"] }
 # fontc crates must match the versions babelfont-rs resolves (1.0.0 from crates.io).
 # A second copy makes `fontdrasil::coords::Location` a distinct type
 # from babelfont's and breaks the wasm build.
