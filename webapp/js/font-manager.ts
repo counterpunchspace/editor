@@ -3412,8 +3412,10 @@ class FontManager {
     }
     /**
      * Update the glyphs whose files changed, from those files alone. Returns
-     * false when the change needs a whole reload: a glyph is new, or (in a
-     * .glyphspackage) its kerning groups changed.
+     * false when the change needs a whole reload: a glyph is new, its kerning
+     * groups changed (in a .glyphspackage), or the source calls the stations
+     * something else than the font does, so that the drawings read from it
+     * would be at none of the font’s or at the wrong one.
      */
     private async reloadGlyphFiles(
         font: OpenedFont,
@@ -3449,8 +3451,24 @@ class FontManager {
                           layoutJson,
                           changedPaths
                       ])
-            ) as { glyphs: Record<string, string[]>; unknown: string[] };
+            ) as {
+                glyphs: Record<string, string[]>;
+                unknown: string[];
+                stations?: Array<[string, string, string | null]>;
+            };
             if (isSupersededSession()) return true;
+            // A designspace knows a station by its name; the font keeps the id
+            // it had when it was opened.
+            const own = stations.map(({ id, format_specific: specific }) => [
+                id,
+                specific?.['norad.designspace.filename'] ?? null,
+                specific?.['norad.designspace.layer'] ?? null
+            ]);
+            if (
+                format === 'designspace' &&
+                JSON.stringify(located.stations) !== JSON.stringify(own)
+            )
+                return false;
             if (located.unknown.length > 0) return false;
             const changedText = new Map(
                 changed.map(({ path, bytes }) => [path, decoder.decode(bytes)])
@@ -3514,8 +3532,12 @@ class FontManager {
             ) as {
                 glyphs: Babelfont.Glyph[];
                 kernGroups: Record<string, [string | null, string | null]>;
+                stations: string[];
             };
             if (isSupersededSession()) return true;
+            const own = stations.map((station) => station.id);
+            if (loaded.stations.sort().join() !== own.sort().join())
+                return false;
             const groupOf = (
                 groups: Record<string, string[]> | undefined,
                 name: string

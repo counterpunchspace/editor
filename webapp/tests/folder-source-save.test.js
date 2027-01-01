@@ -1336,6 +1336,115 @@ describe('designspace projects', () => {
         expect(readText(files, list)).toContain('only.here');
     });
 
+    /** The width of “A” at each station, by weight, and where else it has any. */
+    function widthsOfA(font) {
+        const { masters, glyphs } = font.babelfontData;
+        const { layers } = glyphs.find((glyph) => glyph.name === 'A');
+        const own = layers.filter(
+            ({ master }) => master?.type === 'DefaultForMaster'
+        );
+        return Object.fromEntries(
+            own.map(({ master, width }) => {
+                const station = masters.find(({ id }) => id === master.master);
+                return [station?.location.wght ?? 'no station', width];
+            })
+        );
+    }
+
+    function renameStations(font, names) {
+        names.forEach((name, ix) => {
+            font.babelfontData.masters[ix].name = { dflt: name };
+        });
+        font.fontModel = Font.fromData(font.babelfontData);
+        font.documentState.noteChange([
+            { path: 'masters.0.name', op: 'set', glyphRenames: [] }
+        ]);
+    }
+
+    /** Another app makes the “A” of a UFO wider by 7. */
+    async function widenA(files, glif) {
+        const text = readText(files, glif).replace(
+            /<advance width="(\d+)"/,
+            (_m, width) => `<advance width="${+width + 7}"`
+        );
+        files.set(glif, new TextEncoder().encode(text));
+        await fontManager.handleExternalSourceChanges([glif]);
+    }
+
+    test.each([
+        ['renamed', ['Thin', 'Heavy']],
+        ['swapped', ['Yanone Kaffeesatz Bold', 'Yanone Kaffeesatz ExtraLight']]
+    ])(
+        'CW-80: a changed .glif reaches its station after the stations were %s',
+        async (_how, names) => {
+            const { font, files } = await openLiveProject();
+            renameStations(font, names);
+            await font.save();
+            const before = widthsOfA(font);
+            const expected = { ...before, 112: before[112] + 7 };
+            const glif = `${BOLD}/glyphs/A_.glif`;
+            await widenA(files, glif);
+            expect(showProceedDialog).not.toHaveBeenCalled();
+            expect(widthsOfA(font)).toEqual(expected);
+            await saveWhole(font);
+            expect(readText(files, glif)).toContain(
+                `<advance width="${expected[112]}"`
+            );
+            expect(widthsOfA(font)).toEqual(expected);
+
+            // Once reloaded, the font calls the stations what the document does.
+            const reload = jest.spyOn(
+                fontManager,
+                'reloadCurrentFontFromSource'
+            );
+            await widenA(files, glif);
+            expect(reload).not.toHaveBeenCalled();
+            reload.mockRestore();
+            expect(widthsOfA(font)).toEqual({
+                ...before,
+                112: before[112] + 14
+            });
+        }
+    );
+
+    test('CW-80: unsaved edits are asked about before such a reload', async () => {
+        const { font, files } = await openLiveProject();
+        renameStations(font, ['Thin', 'Heavy']);
+        await font.save();
+        editWidth(font, 'B', 10);
+        const before = widthsOfA(font);
+        showProceedDialog.mockResolvedValue(false);
+        await widenA(files, `${BOLD}/glyphs/A_.glif`);
+        expect(showProceedDialog).toHaveBeenCalledTimes(1);
+        expect(showProceedDialog.mock.calls[0][0]).toBe('Font changed on disk');
+        expect(widthsOfA(font)).toEqual(before);
+        expect(font.documentState.isUnsaved).toBe(true);
+    });
+
+    test('CW-80: a changed .glif reaches the font that was saved as a project', async () => {
+        const { font, files } = await openLiveProject();
+        const data = JSON.parse(JSON.stringify(font.babelfontData));
+        delete data.format_specific['norad.designspace.document'];
+        data.masters.forEach((station, ix) => {
+            delete station.format_specific['norad.designspace.filename'];
+            const was = station.id;
+            station.id = `id-${ix}`;
+            station.name = { dflt: ['Thin', 'Heavy'][ix] };
+            for (const { layers } of data.glyphs)
+                for (const { master } of layers)
+                    if (master?.master === was) master.master = station.id;
+        });
+        useEngine(font, data);
+        font.folderSource.isOrigin = false;
+        await saveWhole(font);
+        const before = widthsOfA(font);
+        const glif = [...files.keys()].find((file) =>
+            file.endsWith('-Heavy.ufo/glyphs/A_.glif')
+        );
+        await widenA(files, glif);
+        expect(widthsOfA(font)).toEqual({ ...before, 112: before[112] + 7 });
+    });
+
     test('files beside the project are not part of it', async () => {
         const { files, committed } = await openProject();
         const reloadSpy = jest.spyOn(

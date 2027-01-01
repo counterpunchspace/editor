@@ -1131,7 +1131,9 @@ pub(crate) fn parse_designspace_layouts(
 }
 
 /// [`ufo_glyph_files_for_paths`] for a designspace project: the glyphs that
-/// changed `.glif` files belong to, with each glyph's files in every UFO.
+/// changed `.glif` files belong to, with each glyph's files in every UFO. Also
+/// returns `"stations": [[id, file, layer | null]]`, the ones that
+/// `load_designspace_glyphs` gives the drawings to.
 #[wasm_bindgen]
 pub fn designspace_glyph_files_for_paths(
     document: &str,
@@ -1144,7 +1146,12 @@ pub fn designspace_glyph_files_for_paths(
     let (glyphs, unknown) =
         babelfont::convertors::designspace::glyph_files_for_paths(document, &layouts, &paths)
             .map_err(js_error("Failed to locate glyph files"))?;
-    Ok(serde_json::json!({ "glyphs": glyphs, "unknown": unknown }).to_string())
+    let stations = babelfont::convertors::designspace::source_stations(document)
+        .map_err(js_error("Failed to read designspace"))?;
+    Ok(
+        serde_json::json!({ "glyphs": glyphs, "unknown": unknown, "stations": stations })
+            .to_string(),
+    )
 }
 
 /// Loads designspace glyphs from their `.glif` files alone, across all
@@ -1168,7 +1175,8 @@ pub fn load_designspace_glyphs(
 /// context of the package's `fontinfo.plist`.
 ///
 /// Returns `{ "glyphs": [babelfont glyph], "kernGroups": { name: [first, second] } }`,
-/// the kerning groups each glyph's file puts it in (`null` for none).
+/// the kerning groups each glyph's file puts it in (`null` for none), and as
+/// `"stations"` the ids of the package's stations.
 #[wasm_bindgen]
 pub fn load_glyphspackage_glyphs(
     fontinfo: &str,
@@ -1198,5 +1206,9 @@ pub fn load_glyphspackage_glyphs(
     }
     let glyphs = serde_json::to_value(&font.glyphs)
         .map_err(|e| JsValue::from_str(&format!("Failed to serialize glyphs: {}", e)))?;
-    Ok(serde_json::json!({ "glyphs": glyphs, "kernGroups": kern_groups }).to_string())
+    let stations: Vec<&str> = font.masters.iter().map(|m| m.id.as_str()).collect();
+    Ok(
+        serde_json::json!({ "glyphs": glyphs, "kernGroups": kern_groups, "stations": stations })
+            .to_string(),
+    )
 }
