@@ -222,7 +222,12 @@ export default defineConfig({
                 '**/cloud-collab-preview-smoke.spec.ts',
                 '**/cloud-collab-product-smoke.spec.ts',
                 '**/cloud-collab-fuzz.spec.ts',
-                '**/cloud-collab-fuzz-scale.spec.ts'
+                '**/cloud-collab-fuzz-scale.spec.ts',
+                // Profiles the local Workers through their inspector port, so
+                // it has nothing to measure on a deployed stack.
+                ...(process.env.CLOUD_COLLAB_REMOTE === '1'
+                    ? ['**/cloud-collab-edit-profile.spec.ts']
+                    : [])
             ],
             timeout: 480000,
             // Each retry reseeds fonts on shared staging (up to 1,000 glyph
