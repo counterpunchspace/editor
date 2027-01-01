@@ -329,6 +329,7 @@ export async function flushOwnPendingEdits(): Promise<void> {
         await new Promise((resolve) => setTimeout(resolve, 0));
     }
     await waitForPendingCommits();
+    window.patchSyncEngine?.settleNames?.();
     window.fontInfoManager?.flushPendingFeatureCodeCommit?.();
     // Writes feature code too, so it follows the code typed before it.
     canvas()?.contextualPositioning?.commitPendingNudge?.();

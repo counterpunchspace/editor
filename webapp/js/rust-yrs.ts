@@ -452,10 +452,16 @@ export class YrsArray<T = unknown> extends YrsAbstractType {
                 b().yrs_array_delete(this._doc!.handle, this._refId, i, len)
             );
     };
-    toArray = (): T[] =>
-        !this._doc
-            ? ([...(this._p ?? [])] as T[])
-            : Array.from({ length: this.length }, (_v, i) => this.get(i));
+    toArray = (): T[] => {
+        if (!this._doc) return [...(this._p ?? [])] as T[];
+        // One by one, each item is looked up from the start of the list: too
+        // slow for a long glyph order.
+        const values = this.toJSON();
+        return values.every((v) => typeof v === 'string') &&
+            typeof this.get(0) !== 'object'
+            ? (values as T[])
+            : values.map((_v, i) => this.get(i));
+    };
     slice = (s = 0, e?: number): T[] => this.toArray().slice(s, e);
     forEach = (cb: (v: T, i: number, a: YrsArray<T>) => void): void =>
         this.toArray().forEach((v, i) => cb(v, i, this));

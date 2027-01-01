@@ -447,6 +447,13 @@ const GLYPHS_GLYPH_METRIC_LEFT_KEY = 'metric_left';
 const GLYPHS_GLYPH_METRIC_RIGHT_KEY = 'metric_right';
 const GLYPHS_LAYER_METRIC_LEFT_KEY = 'com.schriftgestalt.Glyphs.metricLeft';
 const GLYPHS_LAYER_METRIC_RIGHT_KEY = 'com.schriftgestalt.Glyphs.metricRight';
+/** Where a glyph or a drawing keeps the glyph its sidebearings follow. */
+export const METRICS_KEY_FIELDS: readonly string[] = [
+    GLYPHS_GLYPH_METRIC_LEFT_KEY,
+    GLYPHS_GLYPH_METRIC_RIGHT_KEY,
+    GLYPHS_LAYER_METRIC_LEFT_KEY,
+    GLYPHS_LAYER_METRIC_RIGHT_KEY
+];
 export const GLYPHS_COMPONENT_ALIGNMENT_KEY =
     'com.schriftgestalt.Glyphs.alignment';
 const GLYPHS_COMPONENT_ANCHOR_KEY = 'com.schriftgestalt.Glyphs.componentAnchor';

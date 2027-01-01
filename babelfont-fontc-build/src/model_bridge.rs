@@ -2143,6 +2143,19 @@ pub fn doc_glyph_index_by_name(handle: u32, name: &str) -> i32 {
     .unwrap_or(-1)
 }
 
+/// The places of the glyphs with this id; more than one while a rename is half arrived.
+#[wasm_bindgen]
+pub fn doc_glyph_indices_by_id(handle: u32, id: &str) -> Vec<u32> {
+    with_doc(handle, |d| {
+        let places = d.glyphs.iter().enumerate();
+        places
+            .filter(|(_, glyph)| glyph.id() == Some(id))
+            .map(|(index, _)| index as u32)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 #[wasm_bindgen]
 pub fn doc_glyph_names_json(handle: u32) -> Result<String, JsValue> {
     with_doc_result(handle, || "[]".to_string(), |doc| {

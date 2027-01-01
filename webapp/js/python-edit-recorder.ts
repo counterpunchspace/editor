@@ -18,6 +18,7 @@ import {
 import { watchItemMoves } from './item-moves';
 import type { OpenTransactionParticipant } from './patch-sync-engine';
 import { serializeFontCoreWithoutGlyphs } from './python-utils';
+import { renamesIn } from './storable-operations';
 import {
     closeRustDoc,
     copyRustDoc,
@@ -38,6 +39,10 @@ export type SyntheticChangeOperation = {
     replayNewValue?: unknown;
     editSource?: string | null;
     workerReplayTargets?: WorkerReplayTarget[];
+    /** Finds the glyph where it has another name by now. */
+    glyphId?: string;
+    /** Finds the feature where the list has changed by now. */
+    featureKey?: string;
 };
 
 /** The font as last recorded, in whichever form is cheapest for it. */
@@ -248,6 +253,57 @@ function createSyntheticOperationsFromJsonSnapshots(
 }
 
 /**
+ * What changed in the glyph that has `name`. Another id is another glyph,
+ * which took the name: a renamed one, or one made after the first was deleted.
+ */
+function diffGlyph(
+    before: Record<string, unknown> | undefined,
+    after: Record<string, unknown> | undefined,
+    name: string,
+    patchPairs: FontDataPatchPair[]
+): void {
+    const path = ['glyphs', name];
+    if (before?.id && after?.id && before.id !== after.id) {
+        diffFontDataToPatchPairs(before, undefined, path, null, patchPairs);
+        diffFontDataToPatchPairs(undefined, after, path, null, patchPairs);
+    } else diffFontDataToPatchPairs(before, after, path, null, patchPairs);
+}
+
+/**
+ * The new glyph order, where it isn’t what the other operations come to: the
+ * old one with new glyphs at its end.
+ */
+function glyphOrderChange(
+    before: readonly string[],
+    after: readonly string[],
+    operations: readonly SyntheticChangeOperation[]
+): SyntheticChangeOperation[] {
+    const isSame = (order: readonly string[]) =>
+        order.length === after.length &&
+        order.every((name, index) => name === after[index]);
+    const newNames = new Map(
+        renamesIn(operations).map(({ oldName, newName }) => [oldName, newName])
+    );
+    const isThere = new Set(after);
+    const taken = new Set(newNames.values());
+    const kept = new Set<string>();
+    for (const name of before) {
+        const newName = newNames.get(name);
+        if (newName !== undefined) kept.add(newName);
+        // Deleted and made again, it stays where it was.
+        else if (isThere.has(name) && !taken.has(name)) kept.add(name);
+    }
+    if (isSame([...kept, ...after.filter((name) => !kept.has(name))]))
+        return [];
+    return patchPairsToSyntheticOperations([
+        {
+            forward: { op: 'replace', path: ['glyphOrder'], value: [...after] },
+            inverse: { op: 'replace', path: ['glyphOrder'], value: [...before] }
+        }
+    ]);
+}
+
+/**
  * Diff only changed font-core fields and changed/added/removed glyphs using
  * per-glyph string equality before parsing, avoiding full-font JSON parse on
  * large local fonts.
@@ -293,13 +349,7 @@ function createSyntheticOperationsFromScopedSnapshots(
             string,
             unknown
         >;
-        diffFontDataToPatchPairs(
-            beforeGlyph,
-            afterGlyph,
-            ['glyphs', name],
-            null,
-            patchPairs
-        );
+        diffGlyph(beforeGlyph, afterGlyph, name, patchPairs);
     }
 
     for (const [name, beforeGlyphJson] of beforeGlyphJsonByName) {
@@ -310,13 +360,7 @@ function createSyntheticOperationsFromScopedSnapshots(
             string,
             unknown
         >;
-        diffFontDataToPatchPairs(
-            beforeGlyph,
-            undefined,
-            ['glyphs', name],
-            null,
-            patchPairs
-        );
+        diffGlyph(beforeGlyph, undefined, name, patchPairs);
     }
 
     return patchPairsToSyntheticOperations(patchPairs);
@@ -392,6 +436,8 @@ export function createSyntheticOperationsFromRustDocHandles(
         return g !== undefined ? JSON.stringify(g) : null;
     };
 
+    const beforeNames = readGlyphNames(beforeHandle);
+    const afterNames = readGlyphNames(afterHandle);
     const fastDiffEntries = readChangedGlyphs(beforeHandle, afterHandle);
     if (fastDiffEntries !== null) {
         for (const entry of fastDiffEntries) {
@@ -412,17 +458,9 @@ export function createSyntheticOperationsFromRustDocHandles(
                 afterGlyphJson !== null
                     ? (JSON.parse(afterGlyphJson) as Record<string, unknown>)
                     : undefined;
-            diffFontDataToPatchPairs(
-                beforeGlyph,
-                afterGlyph,
-                ['glyphs', entry.name],
-                null,
-                patchPairs
-            );
+            diffGlyph(beforeGlyph, afterGlyph, entry.name, patchPairs);
         }
     } else {
-        const beforeNames = readGlyphNames(beforeHandle);
-        const afterNames = readGlyphNames(afterHandle);
         const beforeIndexByName = new Map<string, number>();
         for (let i = 0; i < beforeNames.length; i += 1) {
             const name = beforeNames[i];
@@ -450,13 +488,7 @@ export function createSyntheticOperationsFromRustDocHandles(
                 string,
                 unknown
             >;
-            diffFontDataToPatchPairs(
-                beforeGlyph,
-                afterGlyph,
-                ['glyphs', name],
-                null,
-                patchPairs
-            );
+            diffGlyph(beforeGlyph, afterGlyph, name, patchPairs);
         }
 
         for (const [name, beforeIdx] of beforeIndexByName) {
@@ -467,17 +499,15 @@ export function createSyntheticOperationsFromRustDocHandles(
                 string,
                 unknown
             >;
-            diffFontDataToPatchPairs(
-                beforeGlyph,
-                undefined,
-                ['glyphs', name],
-                null,
-                patchPairs
-            );
+            diffGlyph(beforeGlyph, undefined, name, patchPairs);
         }
     }
 
-    return patchPairsToSyntheticOperations(patchPairs);
+    const operations = patchPairsToSyntheticOperations(patchPairs);
+    return [
+        ...operations,
+        ...glyphOrderChange(beforeNames, afterNames, operations)
+    ];
 }
 
 /**

@@ -213,6 +213,7 @@ function beforePythonExecution(code?: string, options?: { sync?: boolean }) {
 export function openPythonEditContext(code?: string) {
     const assistantExecution = getActiveAssistantPythonExecution();
     const bridge = window.patchSyncEngine;
+    bridge?.settleNames?.();
     // Returned to the caller. A second overlapping run must not replace the
     // context the first run will close.
     const historyContext = {

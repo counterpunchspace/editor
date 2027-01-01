@@ -195,6 +195,21 @@ describe('PM-17: the focused field', () => {
     });
 });
 
+test('glyph names that other windows changed are settled before a save or a script', async () => {
+    const settleNames = jest.fn();
+    window.patchSyncEngine = {
+        settleNames,
+        beginTransaction: jest.fn(),
+        setRecordingSuppressed: jest.fn()
+    };
+    await pendingEdits.flushPendingEdits();
+    expect(settleNames).toHaveBeenCalledTimes(1);
+    require('../js/python-ui-sync');
+    await window.beforePythonExecution('1');
+    expect(settleNames).toHaveBeenCalledTimes(2);
+    delete window.patchSyncEngine;
+});
+
 test('a field commit that fails is reported by the next save, once', async () => {
     const font = dirtyFont();
     useFont(font);

@@ -164,6 +164,9 @@ export function historyReplayNoticeMessage(
     if (type === 'history-replay-blocked') {
         // A collaborator-edit refusal has its own notice on the cloud asset
         // (font-manager.ts).
+        if (detail?.reason === 'edit-not-stored') {
+            return 'Part of the last change couldn’t be stored, so it was taken back. The font shows what is stored.';
+        }
         if (detail?.reason !== 'document-not-loaded') {
             return null;
         }
@@ -183,7 +186,8 @@ let historyReplayNoticesInstalled = false;
 /**
  * Show the user an undo or redo the engine refused because a document it
  * writes isn't loaded (`history-replay-blocked`, reason
- * `document-not-loaded`), or one that failed (`history-replay-failed`).
+ * `document-not-loaded`), or one that failed (`history-replay-failed`), and
+ * an edit the documents didn’t take (reason `edit-not-stored`).
  * Safe to call more than once.
  */
 export function installHistoryReplayNotices(): void {

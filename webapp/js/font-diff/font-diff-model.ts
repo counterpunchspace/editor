@@ -6,7 +6,9 @@ import {
 import type { Babelfont } from '../babelfont';
 import { userspaceToDesignspace, type UserspaceLocation } from '../locations';
 import { createRustDocRootView, getRustDocBackend } from '../rust-doc-store';
+import { renamesIn } from '../storable-operations';
 import { isPlainObject } from '../yjs-prelim';
+import { keysOfList } from './three-way-merge';
 
 export type FontDiffItemKind = 'added' | 'modified' | 'removed';
 
@@ -743,6 +745,44 @@ export function computeFontDiff(
     }
 }
 
+/**
+ * The font these operations meet can be another than the one they come from:
+ * a glyph renamed since, a feature inserted before. So they also say which
+ * item they mean.
+ */
+function addStableKeys(
+    operations: SyntheticChangeOperation[],
+    beforeHandle: number
+): void {
+    let featureKeys: string[] | null = null;
+    for (const operation of operations) {
+        const { path } = operation;
+        if (
+            path[0] === 'glyphs' &&
+            operation.op === 'remove' &&
+            path.length === 2
+        ) {
+            const { id } = operation.oldValue as { id?: unknown };
+            if (typeof id === 'string' && id) operation.glyphId = id;
+        } else if (path[0] === 'glyphs' && path.length > 2) {
+            const id = readGlyphRecordByName(beforeHandle, String(path[1]))?.id;
+            if (typeof id === 'string' && id) operation.glyphId = id;
+        } else if (
+            path[0] === 'features' &&
+            path[1] === 'features' &&
+            typeof path[2] === 'number'
+        ) {
+            if (!featureKeys) {
+                const at = ['features', 'features'];
+                const list = readJsonPathFromHandle(beforeHandle, at);
+                featureKeys =
+                    (Array.isArray(list) && keysOfList(at, list)) || [];
+            }
+            operation.featureKey = featureKeys[path[2]];
+        }
+    }
+}
+
 function computeFontDiffInner(
     beforeHandle: number,
     afterHandle: number,
@@ -758,6 +798,8 @@ function computeFontDiffInner(
         null,
         afterRoot
     );
+
+    addStableKeys(operations, beforeHandle);
 
     if (operations.length === 0) {
         return {
@@ -1331,7 +1373,10 @@ function computeFontDiffInner(
     const renamedFromSet = new Set<string>();
     const renamedOldToNew = new Map<string, string>();
     const renamedToToFrom = new Map<string, string>();
-    for (const [from, to] of options?.renamedGlyphs ?? []) {
+    const renamedGlyphs =
+        options?.renamedGlyphs ??
+        renamesIn(operations).map(({ oldName, newName }) => [oldName, newName]);
+    for (const [from, to] of renamedGlyphs) {
         if (!from || !to || from === to) continue;
         renames.push({ id: `rename:${from}->${to}`, from, to });
         renamedFromSet.add(from);

@@ -51,6 +51,8 @@ const {
     remove
 } = require('./helpers/canvas-structural-commands');
 
+const { clone, notStored, runScript } = require('./helpers/applied-changes');
+
 const FIXTURES = path.join(__dirname, 'fixtures', 'legacy-rooms');
 // Jest cannot load the compiler WASM: the real worker runs in a child.
 const COMPILE_RUNNER = path.join(__dirname, 'helpers/compile-worker-seed.mjs');
@@ -243,6 +245,38 @@ describe.each(WRITERS)('a room written by %s', (writer) => {
             offset: 25,
             width: 625
         });
+    });
+
+    test('takes what a script changes, and hands it on', () => {
+        const engine = openRoom(writer, `backcompat-script-${writer}`);
+        const before = clone(engine.getFontJsonSnapshot());
+        const next = clone(engine._docView());
+        next.masters[0].kerning = { ...next.masters[0].kerning, 'A:C': -42 };
+        next.masters[1].metrics.XHeight = 512;
+        next.glyphs.find(({ name }) => name === 'B').name = 'C';
+        next.glyphs.find(({ name }) => name === 'A').layers[0].width = 611;
+        runScript(engine, next);
+        expect(notStored).toEqual([]);
+
+        const peer = new PatchSyncEngine(`backcompat-script-peer-${writer}`);
+        peer.applyDocumentSetState(engine.encodeDocumentSet());
+        for (const reader of [engine, peer]) {
+            const font = reader.getFontJsonSnapshot();
+            expect(font.masters[0].kerning['A:C']).toBe(-42);
+            expect(font.masters[1].metrics.XHeight).toBe(512);
+            expect(font.glyphs.map(({ name }) => name).sort()).toEqual([
+                'A',
+                'C',
+                'space'
+            ]);
+            expect(glyph(reader, 'A').layers[0].width).toBe(611);
+            expect(clone(glyph(reader, 'C').layers)).toEqual(
+                before.glyphs.find(({ name }) => name === 'B').layers
+            );
+        }
+        expect(compile(engine.encodeDocumentSet()).length).toBeGreaterThan(500);
+        engine.undo();
+        expect(clone(engine.getFontJsonSnapshot())).toEqual(before);
     });
 
     test('reads its free drawing without shapes wherever it is read by path', () => {

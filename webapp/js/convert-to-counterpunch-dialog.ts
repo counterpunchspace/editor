@@ -39,7 +39,6 @@ import {
     type RustGeneratedFeatureBatch,
     type RustSkillKerningGroupHint
 } from './rust-doc-store';
-import type { SyntheticChangeOperation } from './python-post-execution';
 import { featureGeneratorEngine } from './skills/feature-generator-engine';
 import { extractKerningFeatureRoles } from './skills/feature-code-reader';
 import type { KerningGroupAutoMode } from './skills/managed-kerning-groups';
@@ -494,76 +493,6 @@ async function runSpeculativeConversion(
     }
 }
 
-/**
- * Filter diff operations so glyph renames go through `bridge.renameGlyphs`
- * (preserving cloud Y.Doc glyph IDs), while any additional edits to renamed
- * glyphs apply as `set` operations on their new names.
- */
-function partitionOperationsForBridgeCommit(
-    operations: readonly SyntheticChangeOperation[],
-    renamed: ReadonlyArray<[string, string]>
-): {
-    glyphRenames: Array<{ oldName: string; newName: string }>;
-    syntheticOps: SyntheticChangeOperation[];
-} {
-    if (renamed.length === 0) {
-        return { glyphRenames: [], syntheticOps: [...operations] };
-    }
-    const oldToNew = new Map<string, string>(renamed);
-    const newToOld = new Map<string, string>(
-        renamed.map(([oldName, newName]) => [newName, oldName])
-    );
-    const removedByName = new Map<string, SyntheticChangeOperation>();
-    for (const op of operations) {
-        if (
-            op.op === 'remove' &&
-            op.path.length === 2 &&
-            op.path[0] === 'glyphs' &&
-            typeof op.path[1] === 'string' &&
-            oldToNew.has(op.path[1])
-        ) {
-            removedByName.set(op.path[1], op);
-        }
-    }
-
-    const syntheticOps: SyntheticChangeOperation[] = [];
-    for (const op of operations) {
-        if (
-            op.path.length === 2 &&
-            op.path[0] === 'glyphs' &&
-            typeof op.path[1] === 'string'
-        ) {
-            const gname = op.path[1];
-            if (op.op === 'remove' && oldToNew.has(gname)) {
-                continue;
-            }
-            if (op.op === 'add' && newToOld.has(gname)) {
-                const oldName = newToOld.get(gname)!;
-                const oldRec = removedByName.get(oldName)?.oldValue;
-                syntheticOps.push({
-                    ...op,
-                    op: 'set',
-                    oldValue: oldRec,
-                    newValue: op.newValue
-                });
-                continue;
-            }
-        }
-        if (op.path.length === 1 && op.path[0] === 'glyphOrder') {
-            continue;
-        }
-        syntheticOps.push(op);
-    }
-
-    return {
-        glyphRenames: renamed.map(([oldName, newName]) => ({
-            oldName,
-            newName
-        })),
-        syntheticOps
-    };
-}
-
 async function ensureConvertibleFontReady(
     fontModel: NonNullable<typeof window.currentFontModel>
 ): Promise<void> {
@@ -709,28 +638,15 @@ export async function commitPreviewToLiveFont(
                             }
                         );
                         if (!liveDiff.isEmpty) {
-                            const { glyphRenames, syntheticOps } =
-                                partitionOperationsForBridgeCommit(
-                                    liveDiff.operations,
-                                    liveResult.renamed
-                                );
-                            if (glyphRenames.length > 0) {
-                                bridge.renameGlyphs(
-                                    glyphRenames,
-                                    'Convert to Counterpunch'
-                                );
-                            }
-                            if (syntheticOps.length > 0) {
-                                bridge.applySyntheticChangeSet(
-                                    'Convert to Counterpunch',
-                                    syntheticOps,
-                                    {
-                                        ignoreRecordingSuppression: true,
-                                        compileChangeSource: 'model-edit',
-                                        compileEditType: null
-                                    }
-                                );
-                            }
+                            bridge.applySyntheticChangeSet(
+                                'Convert to Counterpunch',
+                                liveDiff.operations,
+                                {
+                                    ignoreRecordingSuppression: true,
+                                    compileChangeSource: 'model-edit',
+                                    compileEditType: null
+                                }
+                            );
                         }
                     }
                     if (preview.selected.has('features')) {
