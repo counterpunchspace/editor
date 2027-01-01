@@ -1972,6 +1972,14 @@ export function expectOpenAndSeedTrafficBudget(options: {
         )
         .map((req) => req.url);
 
+    // How close each open comes to its limit, and with which glyphs.
+    const glyphIdsFetched = glyphLiveRequests.map(
+        (url) => /glyph(?:%2F|%3A|\/|:)([^/?]{8})/i.exec(url)?.[1] ?? '?'
+    );
+    console.log(
+        `[traffic] ${label}: ${glyphLiveRequests.length} of ${maxGlyphLiveRequests} glyph GET /live (${glyphIdsFetched.join(' ')})`
+    );
+
     if (mode === 'seed') {
         expect(
             packRequests.length,
