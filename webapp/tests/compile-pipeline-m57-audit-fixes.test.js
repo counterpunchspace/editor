@@ -20,6 +20,7 @@ function makeFolderSourceStub() {
     return {
         layout: { format: 'glyphspackage', document: undefined },
         layoutEntries: () => ({}),
+        documentText: () => undefined,
         has: (path) => written.has(path),
         managedPaths: () => Array.from(written.keys()),
         isUnchanged: () => false,

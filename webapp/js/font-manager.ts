@@ -1262,7 +1262,10 @@ export class OpenedFont {
     private async saveFolderSource(
         format: FolderSourceFormat,
         ticket: SaveTicket,
-        options?: { stripOwned?: (fontJson: unknown) => unknown }
+        options?: {
+            stripOwned?: (fontJson: unknown) => unknown;
+            isFull?: boolean;
+        }
     ): Promise<void> {
         const state = this.folderSource;
         if (!state) {
@@ -1471,9 +1474,9 @@ export class OpenedFont {
             });
         } catch (error) {
             adapter.discardPending?.();
-            // The files may be of two saves now, so the next one has to write
-            // everything again.
-            if (isWhole && !staged)
+            // The font’s files may be of two saves now, so the next one has to
+            // write everything again. A Save As elsewhere left them alone.
+            if (isWhole && !staged && (!options?.isFull || isOrigin))
                 this.documentState.changes.requireFullSave();
             throw error;
         }

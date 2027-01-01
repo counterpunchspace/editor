@@ -6587,7 +6587,8 @@ describe('FontManager external source reload', () => {
             .mockResolvedValue(
                 JSON.stringify({
                     glyphs: [{ name: 'A', layers: [], codepoints: [65] }],
-                    kernGroups: { A: [null, null] }
+                    kernGroups: { A: [null, null] },
+                    stations: ['m1']
                 })
             );
         const hydrateSpy = jest
@@ -6665,7 +6666,8 @@ describe('FontManager external source reload', () => {
             .mockResolvedValue(
                 JSON.stringify({
                     glyphs: [{ name: 'A', layers: [], codepoints: [65] }],
-                    kernGroups: { A: [null, null] }
+                    kernGroups: { A: [null, null] },
+                    stations: ['m1']
                 })
             );
         let resolveHydration;
@@ -6885,7 +6887,8 @@ describe('FontManager external source reload', () => {
             .mockResolvedValue(
                 JSON.stringify({
                     glyphs: [{ name: 'A', layers: [], codepoints: [65] }],
-                    kernGroups: { A: [null, null] }
+                    kernGroups: { A: [null, null] },
+                    stations: ['m1']
                 })
             );
         const hydrateSpy = jest
