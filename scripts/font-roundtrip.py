@@ -2,7 +2,7 @@
 """Opens and saves real font sources and compares the files by structure.
 
     font-roundtrip.py [--root DIR] [--sample FILE | --all | PATH…]
-                      [--cases save,font,glyph] [--jobs N] [--report FILE]
+                      [--cases save,font,glyph,convert] [--jobs N] [--report FILE]
 
 Works on copies. A Glyphs 2 file is always upgraded to version 3, so its
 upgrade is checked by what it holds (glyphs, layers, nodes, components,
@@ -12,12 +12,15 @@ For each `.glyphs`, `.glyphspackage`, `.ufo` and
 
 - save: saved whole under a new name, nothing may differ;
 - font: the font's note changed and saved in place, only the note may differ;
-- glyph: one drawing's width changed and saved in place, only that may differ.
+- glyph: one drawing's width changed and saved in place, only that may differ;
+- convert: a Glyphs file saved as a designspace and opened again. Every drawing
+  has to come back: a UFO has no place for some of what it holds, such as the
+  location of a free drawing, and must neither lose a drawing nor be unreadable.
 
 What is known to differ, with the reason, is in `font-roundtrip-known.json`.
 An entry for a loss names its `sources`, so that it can't hide another one.
 Anything else fails the run. The default sample is `font-roundtrip-sample.txt`;
-its paths are relative to the root, a download of the Google Fonts sources
+a line can end in ` | ` and the only cases to check. Its paths are relative to the root, a download of the Google Fonts sources
 (`GF_SOURCES`, else `../gfsources/sources`).
 """
 import argparse
@@ -26,6 +29,7 @@ import concurrent.futures
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import plistlib
 import re
@@ -329,9 +333,106 @@ def copy_source(source, folder):
     return target
 
 
+def matrix(transform):
+    """A component's transform, whose parts can be given in several ways."""
+
+    def times(m, n):
+        (a, b, c, d), (e, f, g, h) = m, n
+        return a * e + c * f, b * e + d * f, a * g + c * h, b * g + d * h
+
+    angle = transform.get("rotation", 0)
+    rotation = (math.cos(angle), math.sin(angle), -math.sin(angle), math.cos(angle))
+    width, height = transform.get("scale", (1, 1))
+    scale = (width, 0, 0, height)
+    skew_x, skew_y = (math.tan(x) for x in transform.get("skew", (0, 0)))
+    skew = (1, skew_y, skew_x, 1)
+    parts = [rotation, scale, skew]
+    if transform.get("order") == "Glyphs":
+        parts = [skew, rotation, scale]
+    linear = times(times(parts[0], parts[1]), parts[2])
+    # The file has five decimals at least; adding 0 makes “-0” a “0”.
+    return [round(x, 3) + 0 for x in (*linear, *transform.get("translation", (0, 0)))]
+
+
+def guide_line(place):
+    """A UFO keeps one coordinate of a horizontal or vertical guide."""
+    angle = place.get("angle", 0) % 360
+    return [0 if angle == 0 else place["x"], 0 if angle == 90 else place["y"], angle]
+
+
+def drawing_values(drawing, stations, backgrounds):
+    """What a drawing shows and where it belongs, from Babelfont JSON."""
+    master = drawing.get("master") or {}
+    kind, station = master.get("type", "FreeFloating"), master.get("master")
+    if station and drawing.get("id") == station and not drawing.get("name"):
+        # Glyphs knows a station's own drawing by its id, whatever else it says.
+        kind = "DefaultForMaster"
+    if station is not None and station not in stations:
+        # Of a station that is gone. It comes back as an extra one of the first.
+        kind, station = "AssociatedWithMaster", next(iter(stations))
+    extra = kind != "DefaultForMaster"
+    out = {
+        "kind": kind,
+        "station": stations.get(station, "none"),
+        # In a UFO, the drawing at a station has no name.
+        "name": (drawing.get("name") or "") if extra else "",
+        "location": drawing.get("location") or {},
+        "width": drawing.get("width", 0),
+        "anchors": sorted([a["name"], a["x"], a["y"]] for a in drawing.get("anchors", [])),
+        "guides": [guide_line(guide["pos"]) for guide in drawing.get("guides", [])],
+    }
+    attributes = (drawing.get("format_specific") or {}).get("com.schriftgestalt.Glyphs.attr") or {}
+    rules = attributes.get("axisRules") or []
+    out["axis range"] = rules if any(rules) else []
+    # A UFO has the paths and the components of a drawing in two lists.
+    out["paths"], out["components"] = [], []
+    for shape in drawing.get("shapes", []):
+        if "nodes" not in shape:
+            out["components"].append([shape["reference"], *matrix(shape.get("transform") or {})])
+            continue
+        nodes = [[n["x"], n["y"], n["nodetype"], n.get("smooth", False)] for n in shape["nodes"]]
+        if not shape["closed"] and nodes:
+            # The type of the first node of an open path says nothing.
+            nodes[0][2] = "start"
+        if nodes:
+            out["paths"].append({"closed": shape["closed"], "nodes": nodes})
+    background = backgrounds.get(drawing.get("background_layer_id"))
+    if background:
+        background = drawing_values(background, stations, {})
+        out["background"] = {key: background[key] for key in ("paths", "components")}
+    return out
+
+
+def drawings_of(font):
+    """Every drawing of an open font, by glyph. Their order doesn't count."""
+    data = json.loads(font.toJSONString())
+    stations = {master["id"]: index for index, master in enumerate(data["masters"])}
+    out = {}
+    for glyph in data["glyphs"]:
+        layers = glyph.get("layers", [])
+        backgrounds = {layer.get("id"): layer for layer in layers if layer.get("is_background")}
+        drawings = [drawing_values(x, stations, backgrounds) for x in layers if not x.get("is_background")]
+        drawings.sort(key=lambda x: json.dumps(x, sort_keys=True))
+        flatten(drawings, f"/glyphs/[{glyph['name']}]/drawings", out)
+    return out
+
+
+def convert_child(path, target):
+    """Prints how the drawings differ once the font is saved as a designspace."""
+    from counterpunch import Font
+
+    font = Font.open(path, automatics=False)
+    before = drawings_of(font)
+    font.save(target)
+    after = drawings_of(Font.open(target, automatics=False))
+    print(json.dumps(differences(before, after)))
+
+
 def save_child(case, path, target):
     """Runs in a process of its own: a crash fails one font, not the run."""
     sys.path.insert(0, str(REPO / "counterpunch-py" / "python"))
+    if case == "convert":
+        return convert_child(path, target)
     from counterpunch import Font
 
     font = Font.open(path, automatics=False)
@@ -464,6 +565,8 @@ def check_cases(source, cases):
     except Exception as error:  # noqa: BLE001 - a broken source is a result
         return {case: ("unreadable", repr(error)[:200]) for case in cases}
     for case in cases:
+        if case == "convert" and source.suffix not in (".glyphs", ".glyphspackage"):
+            continue
         with tempfile.TemporaryDirectory(prefix="font-roundtrip-") as folder:
             folder = Path(folder)
             path = copy_source(source, folder / "in") if source.suffix == ".designspace" else None
@@ -471,12 +574,17 @@ def check_cases(source, cases):
                 (folder / "in").mkdir()
                 path = copy_source(source, folder / "in")
             target = path
-            if case == "save":
+            if case in ("save", "convert"):
                 target = folder / "out" / path.name
                 target.parent.mkdir()
+            if case == "convert":
+                target = target.with_suffix(".designspace")
             expected, error = run_child(case, path, target, folder)
             if error:
                 results[case] = ("error", error)
+                continue
+            if case == "convert":
+                results[case] = as_result({d: [tuple(x) for x in e] for d, e in expected.items()})
                 continue
             try:
                 after = read_font(target)
@@ -520,19 +628,22 @@ def main():
     parser.add_argument("--root", default=os.environ.get("GF_SOURCES", REPO.parent / "gfsources" / "sources"))
     parser.add_argument("--sample", default=HERE / "font-roundtrip-sample.txt")
     parser.add_argument("--all", action="store_true")
-    parser.add_argument("--cases", default="save,font,glyph")
+    parser.add_argument("--cases", default="save,font,glyph,convert")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--unique", action="store_true", help="checks one of several identical sources")
     parser.add_argument("--report", help="writes every difference as JSON")
     args = parser.parse_args()
     root = Path(args.root)
+    only = {}
     if args.paths:
         sources = args.paths
     elif args.all:
         sources = all_sources(root)
     else:
         lines = Path(args.sample).read_text().splitlines()
-        sources = [str(root / line) for line in lines if line and not line.startswith("#")]
+        lines = [line.partition(" | ") for line in lines if line and not line.startswith("#")]
+        sources = [str(root / path) for path, _, _ in lines]
+        only = {str(root / path): own.split(",") for path, _, own in lines if own}
     missing = [s for s in sources if not os.path.exists(s)]
     if missing or not sources:
         print(f"{len(missing)} sources are missing, for example {missing[:1]}", file=sys.stderr)
@@ -546,7 +657,10 @@ def main():
     expected = collections.Counter()
     clean = 0
     with concurrent.futures.ProcessPoolExecutor(args.jobs) as pool:
-        jobs = {pool.submit(check, source, cases): source for source in sources}
+        jobs = {
+            pool.submit(check, source, [c for c in cases if c in only.get(source, cases)]): source
+            for source in sources
+        }
         for done, job in enumerate(concurrent.futures.as_completed(jobs), 1):
             source = jobs[job]
             name = os.path.relpath(source, root)

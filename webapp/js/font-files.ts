@@ -909,6 +909,8 @@ async function saveCurrentFontAsFolderSource(
         previous.path === targetPath &&
         previous.sourcePlugin === plugin &&
         previous.folderSource?.isOrigin === true;
+    // Its files were read again just now, but the font wasn’t.
+    existing.isChangedElsewhere = true;
     const stripOwned = needsStripOwnedFontData(
         previous.sourcePlugin,
         plugin.getId()

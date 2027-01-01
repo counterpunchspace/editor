@@ -303,6 +303,8 @@ type RateLimitCheckingAdapter = FileSystemAdapter & {
     checkRateLimitForFiles?: (paths: string[]) => Promise<void>;
 };
 
+const baseNameOf = (path: string) => path.replace(/\/+$/, '').split('/').pop();
+
 async function collectFolderSourceFilePaths(
     adapter: FileSystemAdapter,
     rootPath: string,
@@ -317,8 +319,7 @@ async function collectFolderSourceFilePaths(
         const items = await adapter.scanDirectory(directory);
         const subdirectories: Array<{ path: string; relPrefix: string }> = [];
         for (const [name, item] of Object.entries(items)) {
-            const baseName =
-                item.path.replace(/\/+$/, '').split('/').pop() || name;
+            const baseName = baseNameOf(item.path) || name;
             const relativePath = relPrefix
                 ? `${relPrefix}/${baseName}`
                 : baseName;
@@ -613,6 +614,13 @@ export class FolderSourceState {
      * next to it, which another place doesn't have.
      */
     isOrigin = true;
+    /**
+     * Whether another app may have added glyphs that the font didn’t get, so
+     * that a glyph only the files have isn’t taken for one the user deleted.
+     * After a reload from disk, too: undoing that takes back what the font
+     * knows of such glyphs.
+     */
+    isChangedElsewhere = false;
     /** What opening the source left out. */
     unread: UnreadSourceFiles = { files: [], missing: [] };
     private hashes = new Map<string, string>();
@@ -629,6 +637,9 @@ export class FolderSourceState {
     static fromRecord(record: FolderSourceRecord): FolderSourceState {
         const state = new FolderSourceState(record.layout, {});
         state.isOrigin = record.isOrigin;
+        // The font can have been reloaded since, and another window can undo
+        // that.
+        state.isChangedElsewhere = true;
         state.unread = record.unread;
         state.hashes = new Map(Object.entries(record.hashes));
         state.layoutTexts = new Map(Object.entries(record.layoutTexts));
@@ -647,6 +658,7 @@ export class FolderSourceState {
 
     /** Nobody knows what the files held: each one counts as changed. */
     forgetContents(): void {
+        this.isChangedElsewhere = true;
         for (const path of this.hashes.keys()) this.hashes.set(path, '');
     }
 
@@ -710,6 +722,23 @@ export class FolderSourceState {
             ...unread.map((path) => [path, '']),
             ...texts
         ]);
+    }
+
+    /**
+     * The names of what is in the project's folder `root` without being part
+     * of it: a new UFO must not take the place of another font's.
+     */
+    async foreignNames(
+        adapter: FileSystemAdapter,
+        root: string
+    ): Promise<string[]> {
+        const own = new Set(
+            [...this.hashes.keys()].map((path) => path.split('/')[0])
+        );
+        const items = Object.entries(await adapter.scanDirectory(root || '/'));
+        return items
+            .map(([name, { path }]) => baseNameOf(path) || name)
+            .filter((name) => !own.has(name));
     }
 
     /** The package's `fontinfo.plist` text (.glyphspackage). */

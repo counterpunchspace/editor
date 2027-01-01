@@ -277,6 +277,9 @@ describe('what a former linked window compares a folder with', () => {
         expect(folderSource.isUnchanged('glyphs/A_.glif', 'newer')).toBe(false);
         expect(folderSource.layoutEntries()).toEqual(main.layoutEntries());
         expect(folderSource.managedPaths()).toEqual(main.managedPaths());
+        // This window can undo a reload that main made meanwhile.
+        expect(main.isChangedElsewhere).toBe(false);
+        expect(folderSource.isChangedElsewhere).toBe(true);
     });
 
     test('every file counts as changed if nobody knows what main read', () => {

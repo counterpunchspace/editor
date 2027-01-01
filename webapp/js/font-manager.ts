@@ -505,8 +505,14 @@ export async function serializeFolderSourceEntries(
         layoutEntries: Record<string, string>;
         /** The font was read from there, see `FolderSourceState.isOrigin`. */
         isOrigin: boolean;
+        /** See `FolderSourceState.isChangedElsewhere`. */
+        isChangedElsewhere?: boolean;
         /** Designspace: the document's file name. */
         document?: string;
+        /** Designspace: its text on disk, if there is one. */
+        documentText?: string;
+        /** Designspace: see `FolderSourceState.foreignNames`. */
+        namesOnDisk?: string[];
     },
     glyphsVersion: GlyphsFormatVersion | null = null
 ): Promise<FolderSourceEntries | null> {
@@ -1226,16 +1232,20 @@ export class OpenedFont {
     ): Promise<void> {
         if (state.format !== 'glyphspackage') return;
         const replaced: string[] = [];
-        for (const path of state.unread.files)
-            if (
-                entries.files[path] !== undefined &&
-                // Someone may have moved it away in the meantime.
-                (await readSourceFileOrNull(
-                    this.sourcePlugin,
-                    joinSourcePath(root, path)
-                ))
-            )
-                replaced.push(path);
+        for (const path of state.unread.files) {
+            const text = entries.files[path];
+            if (text === undefined) continue;
+            // Someone may have moved it away in the meantime.
+            const bytes = await readSourceFileOrNull(
+                this.sourcePlugin,
+                joinSourcePath(root, path)
+            );
+            if (!bytes) continue;
+            // A save that was interrupted has written the same file already.
+            if (new TextDecoder().decode(bytes) === text)
+                state.record(path, text);
+            else replaced.push(path);
+        }
         if (replaced.length === 0) return;
         const isOne = replaced.length === 1;
         const shown = replaced.slice(0, 5).join(', ');
@@ -1271,8 +1281,13 @@ export class OpenedFont {
         const plan = ticket.changes.plan(format, ticket.wasUnsaved);
         const root = folderSourceRoot(this.path, format);
         const layoutEntries = state.layoutEntries();
-        const { isOrigin } = state;
+        const { isOrigin, isChangedElsewhere } = state;
         const document = state.layout.document;
+        const documentText = state.documentText();
+        const namesOnDisk =
+            format === 'designspace'
+                ? await state.foreignNames(adapter, root)
+                : undefined;
         let entries: FolderSourceEntries | null = null;
         if (window.fontManager?.isLinkedLocalSparseFont?.()) {
             await window.fontManager.hydrateAllLocalGlyphs();
@@ -1299,7 +1314,10 @@ export class OpenedFont {
                             fontLevel: plan.fontLevel,
                             layoutEntries,
                             isOrigin,
+                            isChangedElsewhere,
                             document,
+                            documentText,
+                            namesOnDisk,
                             ...glyphsSaveVersionField
                         })
                     ])
@@ -1317,12 +1335,16 @@ export class OpenedFont {
                         fontLevel: plan.fontLevel,
                         layoutEntries,
                         isOrigin,
-                        document
+                        isChangedElsewhere,
+                        document,
+                        documentText,
+                        namesOnDisk
                     },
                     this.glyphsSaveVersion
                 );
             }
         }
+        const isWhole = !entries;
         let stale: string[];
         if (entries) {
             stale = entries.removed.filter((path) => state.has(path));
@@ -1351,7 +1373,10 @@ export class OpenedFont {
                             fontLevel: true,
                             layoutEntries,
                             isOrigin,
+                            isChangedElsewhere,
                             document,
+                            documentText,
+                            namesOnDisk,
                             ...glyphsSaveVersionField
                         })
                     ])
@@ -1365,7 +1390,10 @@ export class OpenedFont {
                         fontLevel: true,
                         layoutEntries,
                         isOrigin,
-                        document
+                        isChangedElsewhere,
+                        document,
+                        documentText,
+                        namesOnDisk
                     },
                     this.glyphsSaveVersion
                 )) as FolderSourceEntries;
@@ -1443,6 +1471,10 @@ export class OpenedFont {
             });
         } catch (error) {
             adapter.discardPending?.();
+            // The files may be of two saves now, so the next one has to write
+            // everything again.
+            if (isWhole && !staged)
+                this.documentState.changes.requireFullSave();
             throw error;
         }
         if (staged) {
@@ -3385,12 +3417,15 @@ class FontManager {
         }
         font.documentState.noteChange();
         state.unread = onDisk.unread;
+        state.isChangedElsewhere = true;
         await this.updateDirtyIndicator();
     }
     /**
      * Update the glyphs whose files changed, from those files alone. Returns
-     * false when the change needs a whole reload: a glyph is new, or (in a
-     * .glyphspackage) its kerning groups changed.
+     * false when the change needs a whole reload: a glyph is new, its kerning
+     * groups changed (in a .glyphspackage), or the source calls the stations
+     * something else than the font does, so that the drawings read from it
+     * would be at none of the font’s or at the wrong one.
      */
     private async reloadGlyphFiles(
         font: OpenedFont,
@@ -3426,8 +3461,24 @@ class FontManager {
                           layoutJson,
                           changedPaths
                       ])
-            ) as { glyphs: Record<string, string[]>; unknown: string[] };
+            ) as {
+                glyphs: Record<string, string[]>;
+                unknown: string[];
+                stations?: Array<[string, string, string | null]>;
+            };
             if (isSupersededSession()) return true;
+            // A designspace knows a station by its name; the font keeps the id
+            // it had when it was opened.
+            const own = stations.map(({ id, format_specific: specific }) => [
+                id,
+                specific?.['norad.designspace.filename'] ?? null,
+                specific?.['norad.designspace.layer'] ?? null
+            ]);
+            if (
+                format === 'designspace' &&
+                JSON.stringify(located.stations) !== JSON.stringify(own)
+            )
+                return false;
             if (located.unknown.length > 0) return false;
             const changedText = new Map(
                 changed.map(({ path, bytes }) => [path, decoder.decode(bytes)])
@@ -3491,8 +3542,12 @@ class FontManager {
             ) as {
                 glyphs: Babelfont.Glyph[];
                 kernGroups: Record<string, [string | null, string | null]>;
+                stations: string[];
             };
             if (isSupersededSession()) return true;
+            const own = stations.map((station) => station.id);
+            if (loaded.stations.sort().join() !== own.sort().join())
+                return false;
             const groupOf = (
                 groups: Record<string, string[]> | undefined,
                 name: string
@@ -3626,6 +3681,8 @@ class FontManager {
             // The font holds what the source holds; later edits are unsaved.
             const sourceMatched = () => {
                 applySourceSnapshot(reloadedFont, snapshot);
+                if (reloadedFont.folderSource)
+                    reloadedFont.folderSource.isChangedElsewhere = true;
                 reloadedFont.documentState.matchSource();
             };
             if (bridge && bridgeStateVector) {

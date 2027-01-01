@@ -65,3 +65,12 @@ ofl/alyamama/sources/Alyamama.glyphs
 ofl/noticiatext/source/NoticiaText-Regular.glyphs
 ofl/shrikhand/masters/Shrikhand.glyphs
 ofl/sometypemono/sources/SometypeMono.glyphs
+# Free drawings and Variations, stations that share a name, guides with negative
+# angles, drawings of a station that is gone, and glyphs that only other UFOs than the default one have.
+ofl/bigshouldersdisplay/Big-Shoulders/sources/Big_Shoulders.glyphs
+ofl/inter/src/Inter-Roman.glyphspackage
+ofl/sourcesans3/Italic/SourceSans3VF-Italic.designspace
+ofl/sourcesans3/Upright/SourceSans3VF-Upright.designspace
+ofl/valleysans/sources/ValleySans-Italic.glyphspackage
+# Any save takes the axis values of its variable font export, see the known list.
+ofl/chivomono/sources/ChivoMono.glyphs | save,convert

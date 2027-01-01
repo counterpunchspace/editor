@@ -410,6 +410,8 @@ describe('saving folder sources file by file', () => {
         const root = `/fonts/${name}`;
         const tree = loadExampleTree(name, root);
         const orphan = `${root}/glyphs/orphan.glyph`;
+        const list = `${root}/order.plist`;
+        const originalList = tree.get(list);
         tree.set(orphan, new TextEncoder().encode('{ damaged'));
         const { font, files, writes, deletions, plugin } =
             await openFolderFiles(name, 'glyphspackage', root, tree);
@@ -437,6 +439,24 @@ describe('saving folder sources file by file', () => {
         expect(text(orphan)).toContain('glyphname = orphan;');
         expect(text(`${root}/order.plist`)).toContain('orphan');
         expect(font.documentState.isUnsaved).toBe(false);
+
+        // A save that stopped before the glyph list has written the file
+        // already. Saving again completes it, and later edits are saved.
+        files.set(list, originalList);
+        font.folderSource = (
+            await readFolderSource(plugin.getAdapter(), root, 'glyphspackage')
+        ).state;
+        expect(font.folderSource.unread.files).toEqual(['glyphs/orphan.glyph']);
+        font.documentState.changes.requireFullSave();
+        font.documentState.noteChange();
+        await font.save();
+        expect(text(list)).toContain('orphan');
+        const added = glyphs.find((g) => g.name === 'orphan');
+        added.layers[0].width = 1234;
+        font.documentState.changes.requireFullSave();
+        font.documentState.noteChange();
+        await font.save();
+        expect(text(orphan)).toContain('width = 1234;');
     });
 
     test('CW-43: included files next to a UFO are read and never written', async () => {
@@ -1012,10 +1032,12 @@ describe('Glyphs 4 packages', () => {
 });
 
 describe('designspace projects', () => {
+    const { Font } = require('../js/babelfont-model');
     let originalOpenedFonts;
     let originalCurrentFontId;
     let bridge;
     let showProceedDialog;
+    let mocks = [];
 
     beforeEach(() => {
         originalOpenedFonts = fontManager.openedFonts;
@@ -1029,6 +1051,7 @@ describe('designspace projects', () => {
 
     afterEach(() => {
         showProceedDialog.mockRestore();
+        for (const mock of mocks.splice(0)) mock.mockRestore();
         bridge?.destroy();
         bridge = null;
         window.patchSyncEngine = undefined;
@@ -1152,6 +1175,370 @@ describe('designspace projects', () => {
         expect(font.documentState.isUnsaved).toBe(false);
         reloadSpy.mockRestore();
     });
+
+    test('a renamed station keeps its UFO', async () => {
+        const { font, files, writes } = await openProject();
+        // As a font from elsewhere, saved here with Save As
+        const { masters, format_specific } = font.babelfontData;
+        delete format_specific['norad.designspace.document'];
+        for (const station of masters) {
+            delete station.format_specific['norad.designspace.filename'];
+            station.name = { dflt: 'Thin' };
+        }
+        font.folderSource.isOrigin = false;
+        font.documentState.changes.requireFullSave();
+        await font.save();
+        const ufos = () => {
+            const text = new TextDecoder().decode(
+                files.get(`${ROOT}/${DOCUMENT}`)
+            );
+            const places = /filename="([^"]+)"[^]*?xvalue="(\d+)"/g;
+            const sources = text.slice(0, text.indexOf('</sources>'));
+            return [...sources.matchAll(places)].map((m) => [m[2], m[1]]);
+        };
+        const expected = [
+            ['24', 'YanoneKaffeesatz-Thin.ufo'],
+            ['112', 'YanoneKaffeesatz-Thin2.ufo']
+        ];
+        expect(ufos()).toEqual(expected);
+
+        writes.length = 0;
+        masters[0].name = { dflt: 'Thin 2' };
+        font.documentState.noteChange([
+            { path: 'masters.0.name', op: 'set', glyphRenames: [] }
+        ]);
+        await font.save();
+        expect(writes).toContain(`${ROOT}/${DOCUMENT}`);
+        expect(writes.filter((file) => file.endsWith('.glif'))).toEqual([]);
+        expect(ufos()).toEqual(expected);
+    });
+
+    test('“Keep my changes” keeps a glyph that another app added to one UFO', async () => {
+        const { font, files } = await openProject();
+        const dir = `${ROOT}/YanoneKaffeesatz-Bold.ufo/glyphs`;
+        const text = (file) => new TextDecoder().decode(files.get(file));
+        const write = (file, content) =>
+            files.set(file, new TextEncoder().encode(content));
+        const glif = text(`${dir}/A_.glif`).replace('"A"', '"only.here"');
+        const list = text(`${dir}/contents.plist`);
+        const key = '<key>only.here</key><string>only.here.glif</string>';
+        write(`${dir}/only.here.glif`, glif);
+        write(
+            `${dir}/contents.plist`,
+            list.replace('</dict>', `${key}</dict>`)
+        );
+        font.documentState.noteChange(['A']);
+        showProceedDialog.mockResolvedValue(false);
+        await fontManager.handleExternalSourceChanges([
+            `${dir}/contents.plist`,
+            `${dir}/only.here.glif`
+        ]);
+        expect(showProceedDialog).toHaveBeenCalledTimes(1);
+        await font.save();
+        expect(text(`${dir}/only.here.glif`)).toBe(glif);
+        expect(text(`${dir}/contents.plist`)).toContain('only.here');
+    });
+
+    /**
+     * The project, with the font's data and its history in the engine as in the
+     * app, and whole reloads that read the folder again.
+     */
+    async function openLiveProject(files = examplesFolder()) {
+        const disk = memoryDisk(files);
+        const read = async (snapshot = {}) => {
+            const { entries, state } = await readFolderSource(
+                disk.plugin.getAdapter(),
+                `${ROOT}/${DOCUMENT}`,
+                'designspace'
+            );
+            snapshot.folderSource = state;
+            const decoded = Object.entries(entries).map(([file, bytes]) => [
+                file,
+                new TextDecoder().decode(bytes)
+            ]);
+            return open_font_file(
+                DOCUMENT,
+                JSON.stringify(Object.fromEntries(decoded))
+            );
+        };
+        const snapshot = {};
+        const json = await read(snapshot);
+        await fontManager.loadFont(json, `${ROOT}/${DOCUMENT}`, disk.plugin);
+        const font = fontManager.currentFont;
+        font.folderSource = snapshot.folderSource;
+        useEngine(
+            font,
+            canonicalizeImportedFontData(JSON.parse(json)).fontData
+        );
+        mocks = [
+            jest
+                .spyOn(fontManager, 'compileEditingFont')
+                .mockResolvedValue(undefined),
+            jest
+                .spyOn(fontManager, 'awaitWorkerCacheUpdate')
+                .mockResolvedValue(undefined),
+            jest
+                .spyOn(fontManager, 'loadBabelfontJsonFromSource')
+                .mockImplementation((_font, into) => read(into))
+        ];
+        return { font, files, ...disk };
+    }
+
+    function useEngine(font, data) {
+        bridge?.destroy();
+        bridge = new ChangeBridge('folder-source-live');
+        bridge.initFromJson(data);
+        window.patchSyncEngine = bridge;
+        font.babelfontData = bridge.getDocView();
+    }
+
+    async function saveWhole(font) {
+        font.fontModel = Font.fromData(font.babelfontData);
+        font.documentState.noteChange();
+        await font.save();
+    }
+
+    const BOLD = `${ROOT}/YanoneKaffeesatz-Bold.ufo`;
+    const readText = (files, file) => new TextDecoder().decode(files.get(file));
+
+    /** Another app adds a glyph to the Bold UFO alone. Returns its files. */
+    function addGlyphToBold(files) {
+        const dir = `${BOLD}/glyphs`;
+        const [glif, list] = ['only.here.glif', 'contents.plist'].map(
+            (file) => `${dir}/${file}`
+        );
+        const drawing = readText(files, `${dir}/A_.glif`);
+        const key = '<key>only.here</key><string>only.here.glif</string>';
+        const contents = readText(files, list);
+        const write = (file, text) =>
+            files.set(file, new TextEncoder().encode(text));
+        write(glif, drawing.replace('"A"', '"only.here"'));
+        write(list, contents.replace('</dict>', `${key}</dict>`));
+        return [glif, list];
+    }
+
+    test('CW-79: undoing a reload deletes no glyph that another app added', async () => {
+        const { font, files } = await openLiveProject();
+        const [glif, list] = addGlyphToBold(files);
+        await fontManager.handleExternalSourceChanges([glif, list]);
+        const added = readText(files, glif);
+        const notes = () =>
+            JSON.stringify(font.babelfontData.masters[1].format_specific);
+        expect(notes()).toContain('only.here');
+
+        const reload = bridge._changeLog.find(
+            (entry) => entry.transactionLabel === 'Reload external source'
+        );
+        bridge.undoHistoryItem(reload.historyItemId);
+        expect(notes()).not.toContain('only.here');
+        await saveWhole(font);
+        expect(readText(files, glif)).toBe(added);
+        expect(readText(files, list)).toContain('only.here');
+    });
+
+    /** The width of “A” at each station, by weight, and where else it has any. */
+    function widthsOfA(font) {
+        const { masters, glyphs } = font.babelfontData;
+        const { layers } = glyphs.find((glyph) => glyph.name === 'A');
+        const own = layers.filter(
+            ({ master }) => master?.type === 'DefaultForMaster'
+        );
+        return Object.fromEntries(
+            own.map(({ master, width }) => {
+                const station = masters.find(({ id }) => id === master.master);
+                return [station?.location.wght ?? 'no station', width];
+            })
+        );
+    }
+
+    function renameStations(font, names) {
+        names.forEach((name, ix) => {
+            font.babelfontData.masters[ix].name = { dflt: name };
+        });
+        font.fontModel = Font.fromData(font.babelfontData);
+        font.documentState.noteChange([
+            { path: 'masters.0.name', op: 'set', glyphRenames: [] }
+        ]);
+    }
+
+    /** Another app makes the “A” of a UFO wider by 7. */
+    async function widenA(files, glif) {
+        const text = readText(files, glif).replace(
+            /<advance width="(\d+)"/,
+            (_m, width) => `<advance width="${+width + 7}"`
+        );
+        files.set(glif, new TextEncoder().encode(text));
+        await fontManager.handleExternalSourceChanges([glif]);
+    }
+
+    test.each([
+        ['renamed', ['Thin', 'Heavy']],
+        ['swapped', ['Yanone Kaffeesatz Bold', 'Yanone Kaffeesatz ExtraLight']]
+    ])(
+        'CW-80: a changed .glif reaches its station after the stations were %s',
+        async (_how, names) => {
+            const { font, files } = await openLiveProject();
+            renameStations(font, names);
+            await font.save();
+            const before = widthsOfA(font);
+            const expected = { ...before, 112: before[112] + 7 };
+            const glif = `${BOLD}/glyphs/A_.glif`;
+            await widenA(files, glif);
+            expect(showProceedDialog).not.toHaveBeenCalled();
+            expect(widthsOfA(font)).toEqual(expected);
+            await saveWhole(font);
+            expect(readText(files, glif)).toContain(
+                `<advance width="${expected[112]}"`
+            );
+            expect(widthsOfA(font)).toEqual(expected);
+
+            // Once reloaded, the font calls the stations what the document does.
+            const reload = jest.spyOn(
+                fontManager,
+                'reloadCurrentFontFromSource'
+            );
+            await widenA(files, glif);
+            expect(reload).not.toHaveBeenCalled();
+            reload.mockRestore();
+            expect(widthsOfA(font)).toEqual({
+                ...before,
+                112: before[112] + 14
+            });
+        }
+    );
+
+    test('CW-80: unsaved edits are asked about before such a reload', async () => {
+        const { font, files } = await openLiveProject();
+        renameStations(font, ['Thin', 'Heavy']);
+        await font.save();
+        editWidth(font, 'B', 10);
+        const before = widthsOfA(font);
+        showProceedDialog.mockResolvedValue(false);
+        await widenA(files, `${BOLD}/glyphs/A_.glif`);
+        expect(showProceedDialog).toHaveBeenCalledTimes(1);
+        expect(showProceedDialog.mock.calls[0][0]).toBe('Font changed on disk');
+        expect(widthsOfA(font)).toEqual(before);
+        expect(font.documentState.isUnsaved).toBe(true);
+    });
+
+    test('CW-80: a changed .glif reaches the font that was saved as a project', async () => {
+        const { font, files } = await openLiveProject();
+        const data = JSON.parse(JSON.stringify(font.babelfontData));
+        delete data.format_specific['norad.designspace.document'];
+        data.masters.forEach((station, ix) => {
+            delete station.format_specific['norad.designspace.filename'];
+            const was = station.id;
+            station.id = `id-${ix}`;
+            station.name = { dflt: ['Thin', 'Heavy'][ix] };
+            for (const { layers } of data.glyphs)
+                for (const { master } of layers)
+                    if (master?.master === was) master.master = station.id;
+        });
+        useEngine(font, data);
+        font.folderSource.isOrigin = false;
+        await saveWhole(font);
+        const before = widthsOfA(font);
+        const glif = [...files.keys()].find((file) =>
+            file.endsWith('-Heavy.ufo/glyphs/A_.glif')
+        );
+        await widenA(files, glif);
+        expect(widthsOfA(font)).toEqual({ ...before, 112: before[112] + 7 });
+    });
+
+    /** Another font's UFO, and its files. */
+    function addForeignUfo(files, ufo) {
+        const own = ['metainfo.plist', 'glyphs/A_.glif'].map((file) => [
+            `${ufo}/${file}`,
+            new TextEncoder().encode(`another font’s ${file}`)
+        ]);
+        for (const [file, bytes] of own) files.set(file, bytes);
+        return () => [...files].filter(([file]) => file.startsWith(`${ufo}/`));
+    }
+
+    const ufosIn = (files, folder) =>
+        [...files.keys()]
+            .filter((file) => file.startsWith(`${folder}/`))
+            .filter((file) => file.endsWith('.ufo/metainfo.plist'))
+            .map((file) => file.slice(folder.length + 1).split('/')[0])
+            .sort();
+
+    test('CW-84: a new station never takes the UFO of another font', async () => {
+        const { font, files, writes } = await openLiveProject();
+        const foreign = addForeignUfo(
+            files,
+            `${ROOT}/YanoneKaffeesatz-Medium.ufo`
+        );
+        const before = foreign();
+        const ufos = ufosIn(files, ROOT);
+        const data = JSON.parse(JSON.stringify(font.babelfontData));
+        const station = JSON.parse(JSON.stringify(data.masters[1]));
+        const copied = station.id;
+        Object.assign(station, { id: 'added', name: { dflt: 'Medium' } });
+        station.location.wght = 80;
+        delete station.format_specific['norad.designspace.filename'];
+        data.masters.push(station);
+        for (const { layers } of data.glyphs) {
+            const drawing = layers.find(
+                ({ master }) =>
+                    master?.type === 'DefaultForMaster' &&
+                    master.master === copied
+            );
+            if (!drawing) continue;
+            const copy = JSON.parse(JSON.stringify(drawing));
+            copy.id = `${drawing.id}-added`;
+            copy.master.master = 'added';
+            layers.push(copy);
+        }
+        useEngine(font, data);
+        await saveWhole(font);
+        expect(foreign()).toEqual(before);
+        const expected = [...ufos, 'YanoneKaffeesatz-Medium2.ufo'].sort();
+        expect(ufosIn(files, ROOT)).toEqual(expected);
+
+        // From now on that UFO is the station's.
+        writes.length = 0;
+        await saveWhole(font);
+        expect(writes).toEqual([]);
+        expect(ufosIn(files, ROOT)).toEqual(expected);
+    });
+
+    test.each(['Bold', 'ExtraLight'])(
+        'CW-84: Save As leaves another font’s %s UFO alone',
+        async (style) => {
+            const ufo = `YanoneKaffeesatz-${style}.ufo`;
+            const { saveCurrentFontAs } = require('../js/font-files');
+            const { font, files, writes, deletions, plugin } =
+                await openLiveProject();
+            const foreign = addForeignUfo(files, `/others/${ufo}`);
+            const before = foreign();
+            const { fontManager: previousManager } = window;
+            window.fontManager = fontManager;
+            try {
+                await saveCurrentFontAs(plugin, `/others/${DOCUMENT}`, {
+                    exists: false
+                });
+            } finally {
+                window.fontManager = previousManager;
+            }
+            expect(foreign()).toEqual(before);
+            const ufos = ufosIn(files, '/others');
+            expect(ufos).toHaveLength(3);
+            const own = ufos.filter((name) => name !== ufo);
+            const document = readText(files, `/others/${DOCUMENT}`);
+            for (const name of own)
+                expect(document).toContain(`filename="${name}"`);
+            expect(document).not.toContain(`filename="${ufo}"`);
+
+            writes.length = 0;
+            editWidth(font, 'A', 10);
+            font.fontModel = Font.fromData(font.babelfontData);
+            await font.save();
+            expect(writes).toHaveLength(1);
+            expect(writes[0]).toMatch(/^\/others\/.*\.ufo\/glyphs\/A_\.glif$/);
+            expect(foreign()).toEqual(before);
+            expect(deletions).toEqual([]);
+        }
+    );
 
     test('files beside the project are not part of it', async () => {
         const { files, committed } = await openProject();

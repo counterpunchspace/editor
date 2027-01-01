@@ -831,9 +831,20 @@ pub(crate) struct SourceSaveRequest {
     /// nobody edited stay as they are.
     #[serde(default)]
     is_origin: bool,
+    /// UFO and designspace: another app may have added glyphs there that the
+    /// font didn't get.
+    #[serde(default)]
+    is_changed_elsewhere: bool,
     /// Designspace only: the document's file name in the project folder.
     #[serde(default)]
     document: String,
+    /// Designspace only: the document's text on disk, if it is there. It tells
+    /// which UFO each station is in.
+    #[serde(default)]
+    document_text: Option<String>,
+    /// Designspace only: the names of what else is in the document's folder.
+    #[serde(default)]
+    names_on_disk: Vec<String>,
     /// Glyphs package only: optional target Glyphs format version (`3` or `4`).
     #[serde(default)]
     glyphs_save_version: Option<u8>,
@@ -851,8 +862,12 @@ pub(crate) fn js_error(context: &str) -> impl Fn(babelfont::BabelfontError) -> J
 /// `{ "glyphs": [names] | null, "fontLevel": bool, "layoutEntries": { path: text } }`:
 /// with `glyphs`, only those glyphs' files are written (and the font-level
 /// files with `fontLevel`), so that a change to one glyph saves one file.
+/// `documentText` is the text of the designspace document on disk, and
+/// `namesOnDisk` names what else is in its folder: no new UFO takes its place.
 /// `isOrigin` says that the font was read from there: anywhere else its UFOs
-/// get the code of the files that their features include.
+/// get the code of the files that their features include. With
+/// `isChangedElsewhere`, glyphs that only the files have are another app's and
+/// stay.
 ///
 /// Returns `{ "files": { path: text }, "removed": [path] }` with paths relative
 /// to the source folder; `removed` lists files a partial save made obsolete.
@@ -889,6 +904,7 @@ pub(crate) fn save_font_source_entries_for_font(
         }
     }
     let own = |layout: babelfont::convertors::ufo::UfoLayout| match request.is_origin {
+        true if !request.is_changed_elsewhere => layout.as_unchanged_origin(),
         true => layout.as_origin(),
         false => layout,
     };
@@ -914,8 +930,14 @@ pub(crate) fn save_font_source_entries_for_font(
         "designspace" => {
             let prepared =
                 prepare_font_for_source_save(font, UFO_LIB_FORMAT_KEY, None, include_font_level);
+            let on_disk = babelfont::convertors::designspace::OnDisk {
+                document: request.document_text.as_deref(),
+                names: &request.names_on_disk,
+                is_origin: request.is_origin,
+            };
             let layouts = babelfont::convertors::designspace::layouts_for_font(
                 &prepared,
+                on_disk,
                 &request.layout_entries,
             )
             .map_err(js_error("Failed to read UFO layouts"))?
@@ -926,6 +948,7 @@ pub(crate) fn save_font_source_entries_for_font(
                 &prepared,
                 babelfont::convertors::designspace::DesignspaceSaveRequest {
                     document: &request.document,
+                    on_disk,
                     layouts: &layouts,
                     glyphs: request.glyphs.as_deref(),
                     font_level: request.font_level,
@@ -1117,7 +1140,9 @@ pub(crate) fn parse_designspace_layouts(
 }
 
 /// [`ufo_glyph_files_for_paths`] for a designspace project: the glyphs that
-/// changed `.glif` files belong to, with each glyph's files in every UFO.
+/// changed `.glif` files belong to, with each glyph's files in every UFO. Also
+/// returns `"stations": [[id, file, layer | null]]`, the ones that
+/// `load_designspace_glyphs` gives the drawings to.
 #[wasm_bindgen]
 pub fn designspace_glyph_files_for_paths(
     document: &str,
@@ -1130,7 +1155,12 @@ pub fn designspace_glyph_files_for_paths(
     let (glyphs, unknown) =
         babelfont::convertors::designspace::glyph_files_for_paths(document, &layouts, &paths)
             .map_err(js_error("Failed to locate glyph files"))?;
-    Ok(serde_json::json!({ "glyphs": glyphs, "unknown": unknown }).to_string())
+    let stations = babelfont::convertors::designspace::source_stations(document)
+        .map_err(js_error("Failed to read designspace"))?;
+    Ok(
+        serde_json::json!({ "glyphs": glyphs, "unknown": unknown, "stations": stations })
+            .to_string(),
+    )
 }
 
 /// Loads designspace glyphs from their `.glif` files alone, across all
@@ -1154,7 +1184,8 @@ pub fn load_designspace_glyphs(
 /// context of the package's `fontinfo.plist`.
 ///
 /// Returns `{ "glyphs": [babelfont glyph], "kernGroups": { name: [first, second] } }`,
-/// the kerning groups each glyph's file puts it in (`null` for none).
+/// the kerning groups each glyph's file puts it in (`null` for none), and as
+/// `"stations"` the ids of the package's stations.
 #[wasm_bindgen]
 pub fn load_glyphspackage_glyphs(
     fontinfo: &str,
@@ -1184,5 +1215,9 @@ pub fn load_glyphspackage_glyphs(
     }
     let glyphs = serde_json::to_value(&font.glyphs)
         .map_err(|e| JsValue::from_str(&format!("Failed to serialize glyphs: {}", e)))?;
-    Ok(serde_json::json!({ "glyphs": glyphs, "kernGroups": kern_groups }).to_string())
+    let stations: Vec<&str> = font.masters.iter().map(|m| m.id.as_str()).collect();
+    Ok(
+        serde_json::json!({ "glyphs": glyphs, "kernGroups": kern_groups, "stations": stations })
+            .to_string(),
+    )
 }
