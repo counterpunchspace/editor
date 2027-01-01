@@ -561,9 +561,72 @@ jobs:
                   path: webapp/test-results
                   if-no-files-found: ignore
 
+    # What Cloudflare bills for editing: people edit at two paces on fonts of
+    # their own, and the report reads the bill of exactly these fonts. The
+    # pricing page’s margins use the result, so this fails when edits became
+    # dearer than it says. Accept a new result in the website repository with
+    # `node scripts/measured-costs.mjs accept <cloud-costs.json>`.
+    cloud-costs:
+        name: cloud · costs
+        needs: cloud-collab-staging-deploy
+        runs-on: ubuntu-latest
+        timeout-minutes: 90
+        steps:
+            - name: Checkout editor
+              uses: actions/checkout@v4
+
+            - name: Checkout website
+              uses: actions/checkout@v4
+              with:
+                  repository: ${{ vars.WEBSITE_REPOSITORY || format('{0}/website', github.repository_owner) }}
+                  ref: ${{ needs.cloud-collab-staging-deploy.outputs.website_sha }}
+                  path: _cloud_e2e/website
+                  token: ${{ secrets.CLOUD_E2E_PAT || github.token }}
+
+            - name: Set up Node.js
+              uses: actions/setup-node@v4
+              with:
+                  node-version: "24"
+
+            - name: Install editor webapp dependencies
+              run: npm install --prefix webapp
+
+            - name: Install Playwright Chromium
+              run: npx --prefix webapp playwright install --with-deps chromium
+
+            - name: Edit fonts on staging at two paces
+              working-directory: webapp
+              env:
+                  CLOUD_COLLAB_COSTS: "1"
+                  CLOUD_COLLAB_E2E: "1"
+                  CLOUD_COLLAB_REMOTE: "1"
+                  CLOUD_E2E_EDITOR_URL: https://staging.editor.counterpunch.space
+                  CLOUD_COLLAB_WEBSITE_URL: https://staging.counterpunch.space
+                  CLOUD_COLLAB_ROOM_URL: https://staging.rooms.counterpunch.space
+                  E2E_OPERATOR_TOKEN: ${{ secrets.E2E_OPERATOR_TOKEN }}
+              run: npx playwright test --project=cloud-collab-costs --reporter=list
+
+            - name: Read from Cloudflare what it billed for them
+              working-directory: webapp
+              env:
+                  CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+                  CLOUDFLARE_ANALYTICS_API_TOKEN: ${{ secrets.CLOUDFLARE_ANALYTICS_API_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
+              run: node scripts/cloud-costs-report.mjs test-results/cloud-costs-run.json --out test-results/cloud-costs.json
+
+            - name: Compare with the pricing page
+              run: node _cloud_e2e/website/scripts/measured-costs.mjs check webapp/test-results/cloud-costs.json
+
+            - name: Upload the figures and Playwright traces
+              if: always()
+              uses: actions/upload-artifact@v4
+              with:
+                  name: cloud-costs
+                  path: webapp/test-results
+                  if-no-files-found: ignore
+
     cloud-collab-staging-leftovers:
-        needs: [tested-build, cloud-collab-e2e, cloud-sign-in-live]
-        if: always() && needs.tested-build.outputs.skip != 'true' && github.event_name != 'pull_request' && needs.cloud-collab-e2e.result != 'cancelled'
+        needs: [tested-build, cloud-collab-e2e, cloud-costs, cloud-sign-in-live]
+        if: always() && needs.tested-build.outputs.skip != 'true' && github.event_name != 'pull_request' && needs.cloud-collab-e2e.result != 'cancelled' && needs.cloud-costs.result != 'cancelled'
         runs-on: ubuntu-latest
         steps:
             - name: Checkout editor
@@ -582,7 +645,7 @@ jobs:
 
     # Publishes the attestation only when every e2e shard passed and staging is clean.
     cloud-collab-e2e-result:
-        needs: [cloud-collab-e2e, cloud-sign-in-live, cloud-collab-staging-leftovers]
+        needs: [cloud-collab-e2e, cloud-costs, cloud-sign-in-live, cloud-collab-staging-leftovers]
         runs-on: ubuntu-latest
         steps:
             - name: Download shard trio

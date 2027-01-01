@@ -223,6 +223,7 @@ export default defineConfig({
                 '**/cloud-collab-product-smoke.spec.ts',
                 '**/cloud-collab-fuzz.spec.ts',
                 '**/cloud-collab-fuzz-scale.spec.ts',
+                '**/cloud-collab-costs.spec.ts',
                 // Profiles the local Workers through their inspector port, so
                 // it has nothing to measure on a deployed stack.
                 ...(process.env.CLOUD_COLLAB_REMOTE === '1'
@@ -254,6 +255,36 @@ export default defineConfig({
                 contextOptions: {}
             }
         },
+        // What Cloudflare bills for editing on staging. Half an hour, most of
+        // it waiting for the rooms’ own compaction, in a CI job of its own.
+        ...(process.env.CLOUD_COLLAB_COSTS === '1'
+            ? [
+                  {
+                      name: 'cloud-collab-costs',
+                      testMatch: ['**/cloud-collab-costs.spec.ts'],
+                      timeout: 3_000_000,
+                      retries: 0,
+                      use: {
+                          ...devices['Desktop Chrome'],
+                          launchOptions: {
+                              ...CLOUD_COLLAB_LAUNCH_BROWSER,
+                              args: [
+                                  '--enable-features=SharedArrayBuffer',
+                                  '--disable-extensions',
+                                  '--disable-background-networking',
+                                  '--disable-background-timer-throttling',
+                                  '--disable-renderer-backgrounding',
+                                  '--disable-sync',
+                                  '--no-default-browser-check',
+                                  '--no-first-run'
+                              ],
+                              chromiumSandbox: false
+                          },
+                          contextOptions: {}
+                      }
+                  }
+              ]
+            : []),
         // The five-window live fuzz is long; it runs on request with
         // CLOUD_COLLAB_FUZZ=1 and never retries, so a failure keeps its seed.
         ...(process.env.CLOUD_COLLAB_FUZZ === '1'
