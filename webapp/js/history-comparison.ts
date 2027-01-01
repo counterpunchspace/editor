@@ -238,6 +238,19 @@ const copyOf = (value: unknown): unknown =>
             )
           : value;
 
+/** Where `key` is in `value`: an entry may name a list’s item by its id. */
+function keyIn(
+    value: unknown,
+    key: string | number
+): string | number | undefined {
+    if (Array.isArray(value)) {
+        if (typeof key === 'number') return key;
+        const at = value.findIndex((item) => isRecord(item) && item.id === key);
+        return at < 0 ? undefined : at;
+    }
+    return isRecord(value) ? key : undefined;
+}
+
 /** A glyph or drawing that an edit’s entries are written into, in place. */
 class EditedValue {
     value: unknown;
@@ -264,15 +277,16 @@ class EditedValue {
             return;
         }
         this._nodes.clear();
-        const last = path[path.length - 1];
-        const parent = this._at(path.slice(0, -1), last);
-        if (Array.isArray(parent))
+        const parent = this._at(path.slice(0, -1), path[path.length - 1]);
+        const last = keyIn(parent, path[path.length - 1]);
+        if (Array.isArray(parent)) {
+            if (last === undefined) return;
             parent.splice(
                 Number(last),
                 isInserted && written !== undefined ? 0 : 1,
                 ...(written === undefined ? [] : [copyOf(written)])
             );
-        else if (isRecord(parent)) {
+        } else if (isRecord(parent) && last !== undefined) {
             if (written === undefined) delete parent[last];
             else parent[last] = copyOf(written);
         }
@@ -280,13 +294,14 @@ class EditedValue {
     /** What `path` leads to, made where it isn’t there; `next` is a key in it. */
     private _at(path: EntryPath, next: string | number): unknown {
         let value = this.value;
-        for (const [index, key] of path.entries()) {
-            if (!isRecord(value) && !Array.isArray(value)) return undefined;
-            const held = (value as Record<string | number, unknown>)[key];
-            if (held === undefined || held === null)
-                (value as Record<string | number, unknown>)[key] =
+        for (const [index, segment] of path.entries()) {
+            const key = keyIn(value, segment);
+            if (key === undefined) return undefined;
+            const held = value as Record<string | number, unknown>;
+            if (held[key] === undefined || held[key] === null)
+                held[key] =
                     typeof (path[index + 1] ?? next) === 'number' ? [] : {};
-            value = (value as Record<string | number, unknown>)[key];
+            value = held[key];
         }
         return value;
     }
@@ -336,6 +351,15 @@ function settledValue(
     return edited.value;
 }
 
+/** Some numbers are stored with 32 bits, and a zero may be left out. */
+const isSameField = (left: unknown, right: unknown): boolean =>
+    isSame(left, right) ||
+    ((typeof left === 'number' || typeof right === 'number') &&
+        [left, right].every(
+            (value) => value === undefined || typeof value === 'number'
+        ) &&
+        Math.fround(Number(left ?? 0)) === Math.fround(Number(right ?? 0)));
+
 /** Whether two whole glyphs or drawings have the same in every field. */
 function isSameWhole(left: unknown, right: unknown): boolean {
     if (isRecord(left) !== isRecord(right)) return false;
@@ -344,29 +368,39 @@ function isSameWhole(left: unknown, right: unknown): boolean {
     );
     return [...new Set([...one.keys(), ...other.keys()])].every((name) => {
         const [a, b] = [one.get(name), other.get(name)];
-        if (name.endsWith(IDS)) return !a || !b || a === b;
-        // An empty list may not be stored.
-        return name.endsWith('#') ? (a ?? 0) === (b ?? 0) : isSame(a, b);
+        return name.endsWith(IDS) ? !a || !b || a === b : isSameField(a, b);
     });
 }
+
+/** A glyph as the documents give it, with its drawings in a list. */
+const withDrawingList = (value: unknown): unknown =>
+    isRecord(value) && isRecord(value.layers)
+        ? { ...value, layers: Object.values(value.layers) }
+        : value;
 
 /**
  * True when a glyph or drawing that an edit made or deleted was `before` and
  * is `after` an undo or redo of it just as all of the edit’s entries in it
  * say. Undo and redo write all of it, so whatever else is there counts.
- * `rootLength` is the length of its path.
+ * `rootLength` is the length of its path; `asStored` gives one the form the
+ * documents hold it in.
  */
 export function isWhatEditSays(
     entries: ComparedEntry[],
     rootLength: number,
     direction: 'undo' | 'redo',
     before: unknown,
-    after: unknown
+    after: unknown,
+    asStored: (value: unknown) => unknown
 ): boolean {
     const [start, end] =
         direction === 'undo' ? [after, before] : [before, after];
-    return (
-        isSameWhole(settledValue(entries, rootLength, 'start'), start) &&
-        isSameWhole(settledValue(entries, rootLength, 'end'), end)
-    );
+    const isSaid = (side: 'start' | 'end', held: unknown): boolean => {
+        const said = settledValue(entries, rootLength, side);
+        return isSameWhole(
+            isRecord(said) ? asStored(withDrawingList(said)) : said,
+            isRecord(held) ? asStored(held) : held
+        );
+    };
+    return isSaid('start', start) && isSaid('end', end);
 }

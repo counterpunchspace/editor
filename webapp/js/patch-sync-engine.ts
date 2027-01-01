@@ -530,6 +530,58 @@ type NodeMove = {
     value: unknown;
 };
 /** History entries that write one part of a drawing, or one path. */
+/** The lists whose items a recorded path names by id, and edits by place. */
+const PLACED_LISTS = new Set(['anchors', 'guides']);
+
+const isListOrHoldsOne = (value: unknown): boolean =>
+    Array.isArray(value) || isPlainRecord(value);
+
+/**
+ * Where the item that is at `place` of `list` now was before `edits` of one
+ * transaction, or the id of one they added; null for one without an id.
+ */
+function placeBeforeEdits(
+    list: EntryPath,
+    place: number,
+    edits: TransactionBufferedOperation[]
+): number | string | null {
+    let was = place;
+    for (let index = edits.length - 1; index >= 0; index -= 1) {
+        const { op, path, newValue } = edits[index];
+        if (path.length > list.length + 1) continue;
+        const shared = Math.min(path.length, list.length);
+        if (!path.slice(0, shared).every((key, at) => key === list[at]))
+            continue;
+        let written = newValue;
+        if (path.length > list.length) {
+            const at = path[list.length];
+            if (typeof at !== 'number') continue;
+            if (op === 'remove') {
+                if (was >= at) was += 1;
+                continue;
+            }
+            if (at > was || (op === 'set' && at !== was)) continue;
+            if (at < was) {
+                was -= 1;
+                continue;
+            }
+        } else {
+            // The whole list, or what holds it, was written.
+            for (const key of list.slice(path.length))
+                written = isPlainRecord(written) ? written[key] : undefined;
+            if (!Array.isArray(written)) {
+                if (op === 'set') continue;
+                return null;
+            }
+            written = written[was];
+        }
+        return isPlainRecord(written) && typeof written.id === 'string'
+            ? written.id
+            : null;
+    }
+    return was;
+}
+
 type HistoryGroup = {
     /** The part’s or the entries’ own path. */
     path: EntryPath;
@@ -571,6 +623,11 @@ const NO_VALUES: Partial<ChangeLogEntry> = {
     replayNewValue: undefined,
     replayLimit: undefined
 };
+/** A category is a name, or an app’s own as `{ Custom: 'Number' }`. */
+const isGlyphCategory = (value: unknown): boolean =>
+    isPlainRecord(value)
+        ? typeof value.Custom === 'string'
+        : typeof value === 'string' && value !== '';
 const entryKey = ({ op, path }: Pick<ChangeLogEntry, 'op' | 'path'>): string =>
     `${op} ${path}`;
 type OptionalDrawingField = 'anchors' | 'guides' | 'format_specific';
@@ -1743,6 +1800,12 @@ export class PatchSyncEngine {
      * never silently bypass author-only undo.
      */
     private _droppedCollaboratorTouchMaxSeq: number | null = null;
+    /** What the open transaction did to lists so far; see `_recordedPath`. */
+    private _recordedListEdits: {
+        buffered: TransactionBufferedOperation[] | null;
+        count: number;
+        byGlyph: Map<string, TransactionBufferedOperation[]>;
+    } = { buffered: null, count: 0, byGlyph: new Map() };
     /** The step of another window that was applied last. */
     private _relayedStep: {
         key: string;
@@ -12635,6 +12698,54 @@ export class PatchSyncEngine {
         this._deferredCoreAfterLayoutOutbox = [];
         this._deferredCoreEntriesAfterLayout = [];
     }
+    /**
+     * `path` with the stored ids of what it goes through. Its places are
+     * those of the model, where the open transaction may have added or
+     * removed anchors and guides already; the documents don’t have that yet.
+     */
+    private _recordedPath(path: EntryPath): EntryPath {
+        if (this._tx.kind !== 'open') return this._stabilizeRecordedPath(path);
+        const known = this._recordedListEdits;
+        const buffered = this._tx.bufferedOperations;
+        if (known.buffered !== buffered) {
+            known.buffered = buffered;
+            known.count = 0;
+            known.byGlyph = new Map();
+        }
+        for (; known.count < buffered.length; known.count += 1) {
+            const operation = buffered[known.count];
+            if (operation.op === 'set' && !isListOrHoldsOne(operation.newValue))
+                continue;
+            const glyph = String(operation.path[1]);
+            const edits = known.byGlyph.get(glyph);
+            if (edits) edits.push(operation);
+            else known.byGlyph.set(glyph, [operation]);
+        }
+        // The place in `glyphs.A.layers.M1.anchors.0`; other lists that are
+        // edited by place, such as a station’s guides, are stored without ids.
+        const at = 5;
+        const edits = known.byGlyph.get(String(path[1]));
+        if (
+            !edits ||
+            path[0] !== 'glyphs' ||
+            typeof path[at] !== 'number' ||
+            !PLACED_LISTS.has(String(path[at - 1]))
+        )
+            return this._stabilizeRecordedPath(path);
+        const place = placeBeforeEdits(path.slice(0, at), path[at], edits);
+        // Nothing is stored where an item without an id was added.
+        if (place === null) return path;
+        const result = this._stabilizeRecordedPath([
+            ...path.slice(0, at),
+            ...(typeof place === 'number' ? [place] : [])
+        ]);
+        const id = typeof place === 'number' ? result[at] : place;
+        return [
+            ...result.slice(0, at),
+            typeof id === 'string' ? id : path[at],
+            ...path.slice(at + 1)
+        ];
+    }
     private _stabilizeRecordedPath(
         path: (string | number)[]
     ): (string | number)[] {
@@ -12672,7 +12783,7 @@ export class PatchSyncEngine {
         if (this._tx.kind !== 'open') this._assertLocalWriteAllowed('edit');
         assertCloudAssetMutable();
         this._assertSparseWriteClosureResident([...path, prop], oldVal, newVal);
-        const fullPath = this._stabilizeRecordedPath([...path, prop]);
+        const fullPath = this._recordedPath([...path, prop]);
         this._queueOrCommitOperations(
             [
                 {
@@ -16272,6 +16383,25 @@ export class PatchSyncEngine {
             ];
         });
     }
+    /** A whole glyph or drawing with what the documents add or leave out. */
+    private _asStored(path: EntryPath, value: unknown): unknown {
+        try {
+            return path.length === 2
+                ? this._normalizeGlyphSnapshot(value, undefined, {
+                      strictDrawings: true,
+                      ignoreExisting: true
+                  })
+                : this._normalizeDrawingSnapshot(
+                      String(path[3]),
+                      value,
+                      undefined,
+                      false
+                  );
+        } catch {
+            // The documents hold no such drawing, so it is nothing they hold.
+            return value;
+        }
+    }
     private _comparedEntries(entries: ChangeLogEntry[]): ComparedEntry[] {
         return entries.map((entry) => ({
             entry,
@@ -16326,7 +16456,8 @@ export class PatchSyncEngine {
                               path.length,
                               'redo',
                               before,
-                              after
+                              after,
+                              (value) => this._asStored(path, value)
                           )
                         : isWhatEntriesSay(said, part, 'start', before) &&
                           isWhatEntriesSay(said, part, 'end', after)
@@ -16644,7 +16775,8 @@ export class PatchSyncEngine {
                             path.length,
                             direction,
                             before,
-                            after
+                            after,
+                            (value) => this._asStored(path, value)
                         )
                     )
                         for (const entry of entries) unknown.add(entry);
@@ -25983,7 +26115,7 @@ export class PatchSyncEngine {
             // and glyphs created in the editor get one). A snapshot is merged
             // over the stored glyph above, so a glyph that still has none lost
             // it; it is refused, never filled in.
-            if (typeof glyphJson.category !== 'string' || !glyphJson.category) {
+            if (!isGlyphCategory(glyphJson.category)) {
                 throw new Error(
                     `[PatchSyncEngine] Refusing the snapshot of glyph ${glyphName}: it has no category`
                 );
