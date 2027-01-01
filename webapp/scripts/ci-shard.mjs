@@ -162,7 +162,10 @@ const GROUPS = {
         'offline-edits': ['tests/cloud-collab-reliability-offline.spec.ts'],
         'offline-reload': ['tests/cloud-collab-offline-reload.spec.ts'],
         'catalog': ['tests/cloud-collab-reliability-catalog.spec.ts'],
-        'integrity': ['tests/cloud-collab-p0-integrity.spec.ts'],
+        'integrity': [
+            'tests/cloud-collab-p0-integrity.spec.ts',
+            'tests/cloud-collab-checkout.spec.ts'
+        ],
         'lifecycle': ['tests/cloud-collab-lifecycle.spec.ts'],
         'quota': ['tests/cloud-collab-quota.spec.ts'],
         'deletion': ['tests/cloud-collab-deletion.spec.ts'],
