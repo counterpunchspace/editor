@@ -520,9 +520,10 @@ class WorkerRequestCounter {
 
     async watch(page: Page): Promise<void> {
         const session = await page.context().newCDPSession(page);
-        // Playwright’s own request events leave the preflights out.
-        session.on('Network.requestWillBeSent', ({ request, type }) =>
-            this.add(request.url, type === 'Preflight')
+        // Playwright’s own request events leave the preflights out. Chrome
+        // gives them the type “Other” here and names them in the initiator.
+        session.on('Network.requestWillBeSent', ({ request, initiator }) =>
+            this.add(request.url, initiator.type === 'preflight')
         );
         session.on('Network.webSocketCreated', ({ url }) => this.add(url));
         await session.send('Network.enable');
