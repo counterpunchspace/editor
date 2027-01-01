@@ -478,6 +478,29 @@ async function inspectLayout2KerningShards(
 
 test.describe.configure({ mode: 'serial' });
 
+/**
+ * The glyphs whose document lacks the revision the room names, each with both
+ * revisions. An open fetches every one of them again.
+ */
+const outOfDateGlyphs = (page: Page): Promise<string> =>
+    page.evaluate(() => {
+        const bridge = (window as any).patchSyncEngine;
+        return (bridge.listGlyphRevisionTokens?.() ?? [])
+            .filter(
+                (token: any) =>
+                    bridge.hasResidentGlyphDocument(`glyph:${token.glyphId}`) &&
+                    !bridge.glyphHasCatchUpRevision(
+                        `glyph:${token.glyphId}`,
+                        token.revision
+                    )
+            )
+            .map(
+                (token: any) =>
+                    `${bridge._glyphNameById?.get(token.glyphId)} room ${token.revision.slice(-14)} here ${bridge._readGlyphSyncRevision?.(token.glyphId)?.slice(-14)} waiting ${[...(bridge._glyphRevisionsAwaitingFetch?.get(token.glyphId) ?? [])].map((r: string) => r.slice(-14))}`
+            )
+            .join('; ');
+    });
+
 test.describe('cloud collaboration fuzz', () => {
     // The seed stays out of the title: with FUZZ_SEED=random the runner and
     // its worker each draw one, and the title must match. It is logged.
@@ -17736,6 +17759,9 @@ test.describe('cloud collaboration fuzz', () => {
                     ?.width;
                 let behArWalBurstDocId: string | null = null;
                 record('tab close: O2 offline');
+                console.log(
+                    `[traffic] glyphs out of date in O2 before it closes: ${await outOfDateGlyphs(windows[2].page)}`
+                );
                 await ownerSecondContext.setOffline(true);
                 try {
                     if (canCheckP) {
