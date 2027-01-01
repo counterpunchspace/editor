@@ -1032,10 +1032,12 @@ describe('Glyphs 4 packages', () => {
 });
 
 describe('designspace projects', () => {
+    const { Font } = require('../js/babelfont-model');
     let originalOpenedFonts;
     let originalCurrentFontId;
     let bridge;
     let showProceedDialog;
+    let mocks = [];
 
     beforeEach(() => {
         originalOpenedFonts = fontManager.openedFonts;
@@ -1049,6 +1051,7 @@ describe('designspace projects', () => {
 
     afterEach(() => {
         showProceedDialog.mockRestore();
+        for (const mock of mocks.splice(0)) mock.mockRestore();
         bridge?.destroy();
         bridge = null;
         window.patchSyncEngine = undefined;
@@ -1234,6 +1237,103 @@ describe('designspace projects', () => {
         await font.save();
         expect(text(`${dir}/only.here.glif`)).toBe(glif);
         expect(text(`${dir}/contents.plist`)).toContain('only.here');
+    });
+
+    /**
+     * The project, with the font's data and its history in the engine as in the
+     * app, and whole reloads that read the folder again.
+     */
+    async function openLiveProject(files = examplesFolder()) {
+        const disk = memoryDisk(files);
+        const read = async (snapshot = {}) => {
+            const { entries, state } = await readFolderSource(
+                disk.plugin.getAdapter(),
+                `${ROOT}/${DOCUMENT}`,
+                'designspace'
+            );
+            snapshot.folderSource = state;
+            const decoded = Object.entries(entries).map(([file, bytes]) => [
+                file,
+                new TextDecoder().decode(bytes)
+            ]);
+            return open_font_file(
+                DOCUMENT,
+                JSON.stringify(Object.fromEntries(decoded))
+            );
+        };
+        const snapshot = {};
+        const json = await read(snapshot);
+        await fontManager.loadFont(json, `${ROOT}/${DOCUMENT}`, disk.plugin);
+        const font = fontManager.currentFont;
+        font.folderSource = snapshot.folderSource;
+        useEngine(
+            font,
+            canonicalizeImportedFontData(JSON.parse(json)).fontData
+        );
+        mocks = [
+            jest
+                .spyOn(fontManager, 'compileEditingFont')
+                .mockResolvedValue(undefined),
+            jest
+                .spyOn(fontManager, 'awaitWorkerCacheUpdate')
+                .mockResolvedValue(undefined),
+            jest
+                .spyOn(fontManager, 'loadBabelfontJsonFromSource')
+                .mockImplementation((_font, into) => read(into))
+        ];
+        return { font, files, ...disk };
+    }
+
+    function useEngine(font, data) {
+        bridge?.destroy();
+        bridge = new ChangeBridge('folder-source-live');
+        bridge.initFromJson(data);
+        window.patchSyncEngine = bridge;
+        font.babelfontData = bridge.getDocView();
+    }
+
+    async function saveWhole(font) {
+        font.fontModel = Font.fromData(font.babelfontData);
+        font.documentState.noteChange();
+        await font.save();
+    }
+
+    const BOLD = `${ROOT}/YanoneKaffeesatz-Bold.ufo`;
+    const readText = (files, file) => new TextDecoder().decode(files.get(file));
+
+    /** Another app adds a glyph to the Bold UFO alone. Returns its files. */
+    function addGlyphToBold(files) {
+        const dir = `${BOLD}/glyphs`;
+        const [glif, list] = ['only.here.glif', 'contents.plist'].map(
+            (file) => `${dir}/${file}`
+        );
+        const drawing = readText(files, `${dir}/A_.glif`);
+        const key = '<key>only.here</key><string>only.here.glif</string>';
+        const contents = readText(files, list);
+        const write = (file, text) =>
+            files.set(file, new TextEncoder().encode(text));
+        write(glif, drawing.replace('"A"', '"only.here"'));
+        write(list, contents.replace('</dict>', `${key}</dict>`));
+        return [glif, list];
+    }
+
+    test('CW-79: undoing a reload deletes no glyph that another app added', async () => {
+        const { font, files } = await openLiveProject();
+        const [glif, list] = addGlyphToBold(files);
+        await fontManager.handleExternalSourceChanges([glif, list]);
+        const added = readText(files, glif);
+        const notes = () =>
+            JSON.stringify(font.babelfontData.masters[1].format_specific);
+        expect(notes()).toContain('only.here');
+
+        const reload = bridge._changeLog.find(
+            (entry) => entry.transactionLabel === 'Reload external source'
+        );
+        bridge.undoHistoryItem(reload.historyItemId);
+        expect(notes()).not.toContain('only.here');
+        await saveWhole(font);
+        expect(readText(files, glif)).toBe(added);
+        expect(readText(files, list)).toContain('only.here');
     });
 
     test('files beside the project are not part of it', async () => {

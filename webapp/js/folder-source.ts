@@ -600,7 +600,6 @@ export function describeUnread(unread: UnreadSourceFiles): string | null {
 export type FolderSourceRecord = {
     layout: FolderSourceLayout;
     isOrigin: boolean;
-    isChangedElsewhere?: boolean;
     unread: UnreadSourceFiles;
     hashes: Record<string, string>;
     layoutTexts: Record<string, string>;
@@ -617,6 +616,8 @@ export class FolderSourceState {
     /**
      * Whether another app may have added glyphs that the font didn’t get, so
      * that a glyph only the files have isn’t taken for one the user deleted.
+     * After a reload from disk, too: undoing that takes back what the font
+     * knows of such glyphs.
      */
     isChangedElsewhere = false;
     /** What opening the source left out. */
@@ -635,7 +636,9 @@ export class FolderSourceState {
     static fromRecord(record: FolderSourceRecord): FolderSourceState {
         const state = new FolderSourceState(record.layout, {});
         state.isOrigin = record.isOrigin;
-        state.isChangedElsewhere = record.isChangedElsewhere ?? true;
+        // The font can have been reloaded since, and another window can undo
+        // that.
+        state.isChangedElsewhere = true;
         state.unread = record.unread;
         state.hashes = new Map(Object.entries(record.hashes));
         state.layoutTexts = new Map(Object.entries(record.layoutTexts));
@@ -646,7 +649,6 @@ export class FolderSourceState {
         return {
             layout: this.layout,
             isOrigin: this.isOrigin,
-            isChangedElsewhere: this.isChangedElsewhere,
             unread: this.unread,
             hashes: Object.fromEntries(this.hashes),
             layoutTexts: Object.fromEntries(this.layoutTexts)

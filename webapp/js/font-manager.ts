@@ -3649,6 +3649,8 @@ class FontManager {
             // The font holds what the source holds; later edits are unsaved.
             const sourceMatched = () => {
                 applySourceSnapshot(reloadedFont, snapshot);
+                if (reloadedFont.folderSource)
+                    reloadedFont.folderSource.isChangedElsewhere = true;
                 reloadedFont.documentState.matchSource();
             };
             if (bridge && bridgeStateVector) {
