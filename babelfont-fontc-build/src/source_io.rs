@@ -831,9 +831,17 @@ pub(crate) struct SourceSaveRequest {
     /// nobody edited stay as they are.
     #[serde(default)]
     is_origin: bool,
+    /// UFO and designspace: another app may have added glyphs there that the
+    /// font didn't get.
+    #[serde(default)]
+    is_changed_elsewhere: bool,
     /// Designspace only: the document's file name in the project folder.
     #[serde(default)]
     document: String,
+    /// Designspace only: the document's text on disk, if it is there. It tells
+    /// which UFO each station is in.
+    #[serde(default)]
+    document_text: Option<String>,
     /// Glyphs package only: optional target Glyphs format version (`3` or `4`).
     #[serde(default)]
     glyphs_save_version: Option<u8>,
@@ -851,8 +859,11 @@ pub(crate) fn js_error(context: &str) -> impl Fn(babelfont::BabelfontError) -> J
 /// `{ "glyphs": [names] | null, "fontLevel": bool, "layoutEntries": { path: text } }`:
 /// with `glyphs`, only those glyphs' files are written (and the font-level
 /// files with `fontLevel`), so that a change to one glyph saves one file.
+/// `documentText` is the text of the designspace document on disk.
 /// `isOrigin` says that the font was read from there: anywhere else its UFOs
-/// get the code of the files that their features include.
+/// get the code of the files that their features include. With
+/// `isChangedElsewhere`, glyphs that only the files have are another app's and
+/// stay.
 ///
 /// Returns `{ "files": { path: text }, "removed": [path] }` with paths relative
 /// to the source folder; `removed` lists files a partial save made obsolete.
@@ -889,6 +900,7 @@ pub(crate) fn save_font_source_entries_for_font(
         }
     }
     let own = |layout: babelfont::convertors::ufo::UfoLayout| match request.is_origin {
+        true if !request.is_changed_elsewhere => layout.as_unchanged_origin(),
         true => layout.as_origin(),
         false => layout,
     };
@@ -916,6 +928,7 @@ pub(crate) fn save_font_source_entries_for_font(
                 prepare_font_for_source_save(font, UFO_LIB_FORMAT_KEY, None, include_font_level);
             let layouts = babelfont::convertors::designspace::layouts_for_font(
                 &prepared,
+                request.document_text.as_deref(),
                 &request.layout_entries,
             )
             .map_err(js_error("Failed to read UFO layouts"))?
@@ -926,6 +939,7 @@ pub(crate) fn save_font_source_entries_for_font(
                 &prepared,
                 babelfont::convertors::designspace::DesignspaceSaveRequest {
                     document: &request.document,
+                    on_disk: request.document_text.as_deref(),
                     layouts: &layouts,
                     glyphs: request.glyphs.as_deref(),
                     font_level: request.font_level,

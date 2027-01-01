@@ -505,8 +505,12 @@ export async function serializeFolderSourceEntries(
         layoutEntries: Record<string, string>;
         /** The font was read from there, see `FolderSourceState.isOrigin`. */
         isOrigin: boolean;
+        /** See `FolderSourceState.isChangedElsewhere`. */
+        isChangedElsewhere?: boolean;
         /** Designspace: the document's file name. */
         document?: string;
+        /** Designspace: its text on disk, if there is one. */
+        documentText?: string;
     },
     glyphsVersion: GlyphsFormatVersion | null = null
 ): Promise<FolderSourceEntries | null> {
@@ -1275,8 +1279,9 @@ export class OpenedFont {
         const plan = ticket.changes.plan(format, ticket.wasUnsaved);
         const root = folderSourceRoot(this.path, format);
         const layoutEntries = state.layoutEntries();
-        const { isOrigin } = state;
+        const { isOrigin, isChangedElsewhere } = state;
         const document = state.layout.document;
+        const documentText = state.documentText();
         let entries: FolderSourceEntries | null = null;
         if (window.fontManager?.isLinkedLocalSparseFont?.()) {
             await window.fontManager.hydrateAllLocalGlyphs();
@@ -1303,7 +1308,9 @@ export class OpenedFont {
                             fontLevel: plan.fontLevel,
                             layoutEntries,
                             isOrigin,
+                            isChangedElsewhere,
                             document,
+                            documentText,
                             ...glyphsSaveVersionField
                         })
                     ])
@@ -1321,12 +1328,15 @@ export class OpenedFont {
                         fontLevel: plan.fontLevel,
                         layoutEntries,
                         isOrigin,
-                        document
+                        isChangedElsewhere,
+                        document,
+                        documentText
                     },
                     this.glyphsSaveVersion
                 );
             }
         }
+        const isWhole = !entries;
         let stale: string[];
         if (entries) {
             stale = entries.removed.filter((path) => state.has(path));
@@ -1355,7 +1365,9 @@ export class OpenedFont {
                             fontLevel: true,
                             layoutEntries,
                             isOrigin,
+                            isChangedElsewhere,
                             document,
+                            documentText,
                             ...glyphsSaveVersionField
                         })
                     ])
@@ -1369,7 +1381,9 @@ export class OpenedFont {
                         fontLevel: true,
                         layoutEntries,
                         isOrigin,
-                        document
+                        isChangedElsewhere,
+                        document,
+                        documentText
                     },
                     this.glyphsSaveVersion
                 )) as FolderSourceEntries;
@@ -1447,6 +1461,10 @@ export class OpenedFont {
             });
         } catch (error) {
             adapter.discardPending?.();
+            // The files may be of two saves now, so the next one has to write
+            // everything again.
+            if (isWhole && !staged)
+                this.documentState.changes.requireFullSave();
             throw error;
         }
         if (staged) {
@@ -3389,6 +3407,7 @@ class FontManager {
         }
         font.documentState.noteChange();
         state.unread = onDisk.unread;
+        state.isChangedElsewhere = true;
         await this.updateDirtyIndicator();
     }
     /**

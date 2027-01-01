@@ -600,6 +600,7 @@ export function describeUnread(unread: UnreadSourceFiles): string | null {
 export type FolderSourceRecord = {
     layout: FolderSourceLayout;
     isOrigin: boolean;
+    isChangedElsewhere?: boolean;
     unread: UnreadSourceFiles;
     hashes: Record<string, string>;
     layoutTexts: Record<string, string>;
@@ -613,6 +614,11 @@ export class FolderSourceState {
      * next to it, which another place doesn't have.
      */
     isOrigin = true;
+    /**
+     * Whether another app may have added glyphs that the font didn’t get, so
+     * that a glyph only the files have isn’t taken for one the user deleted.
+     */
+    isChangedElsewhere = false;
     /** What opening the source left out. */
     unread: UnreadSourceFiles = { files: [], missing: [] };
     private hashes = new Map<string, string>();
@@ -629,6 +635,7 @@ export class FolderSourceState {
     static fromRecord(record: FolderSourceRecord): FolderSourceState {
         const state = new FolderSourceState(record.layout, {});
         state.isOrigin = record.isOrigin;
+        state.isChangedElsewhere = record.isChangedElsewhere ?? true;
         state.unread = record.unread;
         state.hashes = new Map(Object.entries(record.hashes));
         state.layoutTexts = new Map(Object.entries(record.layoutTexts));
@@ -639,6 +646,7 @@ export class FolderSourceState {
         return {
             layout: this.layout,
             isOrigin: this.isOrigin,
+            isChangedElsewhere: this.isChangedElsewhere,
             unread: this.unread,
             hashes: Object.fromEntries(this.hashes),
             layoutTexts: Object.fromEntries(this.layoutTexts)
@@ -647,6 +655,7 @@ export class FolderSourceState {
 
     /** Nobody knows what the files held: each one counts as changed. */
     forgetContents(): void {
+        this.isChangedElsewhere = true;
         for (const path of this.hashes.keys()) this.hashes.set(path, '');
     }
 

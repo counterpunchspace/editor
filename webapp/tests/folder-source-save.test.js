@@ -1173,6 +1173,69 @@ describe('designspace projects', () => {
         reloadSpy.mockRestore();
     });
 
+    test('a renamed station keeps its UFO', async () => {
+        const { font, files, writes } = await openProject();
+        // As a font from elsewhere, saved here with Save As
+        const { masters, format_specific } = font.babelfontData;
+        delete format_specific['norad.designspace.document'];
+        for (const station of masters) {
+            delete station.format_specific['norad.designspace.filename'];
+            station.name = { dflt: 'Thin' };
+        }
+        font.folderSource.isOrigin = false;
+        font.documentState.changes.requireFullSave();
+        await font.save();
+        const ufos = () => {
+            const text = new TextDecoder().decode(
+                files.get(`${ROOT}/${DOCUMENT}`)
+            );
+            const places = /filename="([^"]+)"[^]*?xvalue="(\d+)"/g;
+            const sources = text.slice(0, text.indexOf('</sources>'));
+            return [...sources.matchAll(places)].map((m) => [m[2], m[1]]);
+        };
+        const expected = [
+            ['24', 'YanoneKaffeesatz-Thin.ufo'],
+            ['112', 'YanoneKaffeesatz-Thin2.ufo']
+        ];
+        expect(ufos()).toEqual(expected);
+
+        writes.length = 0;
+        masters[0].name = { dflt: 'Thin 2' };
+        font.documentState.noteChange([
+            { path: 'masters.0.name', op: 'set', glyphRenames: [] }
+        ]);
+        await font.save();
+        expect(writes).toContain(`${ROOT}/${DOCUMENT}`);
+        expect(writes.filter((file) => file.endsWith('.glif'))).toEqual([]);
+        expect(ufos()).toEqual(expected);
+    });
+
+    test('“Keep my changes” keeps a glyph that another app added to one UFO', async () => {
+        const { font, files } = await openProject();
+        const dir = `${ROOT}/YanoneKaffeesatz-Bold.ufo/glyphs`;
+        const text = (file) => new TextDecoder().decode(files.get(file));
+        const write = (file, content) =>
+            files.set(file, new TextEncoder().encode(content));
+        const glif = text(`${dir}/A_.glif`).replace('"A"', '"only.here"');
+        const list = text(`${dir}/contents.plist`);
+        const key = '<key>only.here</key><string>only.here.glif</string>';
+        write(`${dir}/only.here.glif`, glif);
+        write(
+            `${dir}/contents.plist`,
+            list.replace('</dict>', `${key}</dict>`)
+        );
+        font.documentState.noteChange(['A']);
+        showProceedDialog.mockResolvedValue(false);
+        await fontManager.handleExternalSourceChanges([
+            `${dir}/contents.plist`,
+            `${dir}/only.here.glif`
+        ]);
+        expect(showProceedDialog).toHaveBeenCalledTimes(1);
+        await font.save();
+        expect(text(`${dir}/only.here.glif`)).toBe(glif);
+        expect(text(`${dir}/contents.plist`)).toContain('only.here');
+    });
+
     test('files beside the project are not part of it', async () => {
         const { files, committed } = await openProject();
         const reloadSpy = jest.spyOn(
