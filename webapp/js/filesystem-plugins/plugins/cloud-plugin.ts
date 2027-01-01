@@ -4586,8 +4586,15 @@ export class CloudPlugin extends FilesystemPlugin {
             let aborted = false;
             let offline = false;
             for (let wait = 0; isStillActive() && wait < 120; wait += 1) {
+                // An edit held back to be sent with the next ones, or on its
+                // way to the session, isn’t counted as pending; the report
+                // must not overtake it.
+                const engine = window.patchSyncEngine;
+                const isHeld = engine?.hasHeldCloudSends === true;
+                if (engine?.waitForPendingCloudCommits)
+                    await engine.waitForPendingCloudCommits();
                 const durability = await this.waitForCloudGlyphDurability();
-                if (!isStillActive() || durability.durable) break;
+                if (!isStillActive() || (durability.durable && !isHeld)) break;
                 if (durability.reason === 'offline') {
                     offline = true;
                     break;

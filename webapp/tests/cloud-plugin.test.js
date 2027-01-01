@@ -5640,6 +5640,59 @@ describe('CloudPlugin Phase B hardening', () => {
         }
     });
 
+    test('CT-155: a deleted glyph is reported only after its held edit was sent', async () => {
+        const plugin = new CloudPlugin();
+        Object.defineProperty(plugin, '_websiteBaseUrl', {
+            get: () => 'https://site.test'
+        });
+        plugin._activeAssetId = 'asset-A';
+        plugin._liveCatalogGlyphIds = () => new Set(['g-1']);
+        plugin._catalogSyncState.orphanState = {
+            assetId: 'asset-A',
+            known: new Set(['g-1', 'g-2']),
+            reconciled: true,
+            forbidden: false
+        };
+        const events = [];
+        plugin.waitForCloudGlyphDurability = jest.fn(async () => ({
+            durable: true,
+            pendingCount: 0
+        }));
+        const previousEngine = window.patchSyncEngine;
+        const previousFontManager = window.fontManager;
+        const previousFetch = global.fetch;
+        window.patchSyncEngine = {
+            hasHeldCloudSends: true,
+            waitForPendingCloudCommits: async () => {}
+        };
+        window.fontManager = {
+            currentFont: { sourcePlugin: plugin, path: 'cloud://asset-A' }
+        };
+        global.fetch = jest.fn(async (url, init) => {
+            events.push([String(url).split('/').pop(), JSON.parse(init.body)]);
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({ glyphCount: 1000 })
+            };
+        });
+        const sent = setTimeout(() => {
+            events.push('sent');
+            window.patchSyncEngine.hasHeldCloudSends = false;
+        }, 50);
+        try {
+            plugin.syncCatalogGlyphCount();
+            await plugin.catalogSyncState.promise;
+            expect(events[0]).toBe('sent');
+            expect(events[1]).toEqual(['glyph-orphans', { mark: ['g-2'] }]);
+        } finally {
+            clearTimeout(sent);
+            global.fetch = previousFetch;
+            window.fontManager = previousFontManager;
+            window.patchSyncEngine = previousEngine;
+        }
+    });
+
     test('_hydrateOverviewGlyphs skips resident emptied glyph shards before catalog tombstone commits', async () => {
         const plugin = new CloudPlugin();
         Object.defineProperty(plugin, '_websiteBaseUrl', {
