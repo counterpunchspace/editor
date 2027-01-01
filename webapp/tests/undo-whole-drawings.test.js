@@ -65,6 +65,15 @@ const CHANGES = {
     'sets color': (d) => {
         d.color = { r: 1, g: 2, b: 3, a: 255 };
     },
+    'sets a location of zero': (d) => {
+        d.location = { wght: 0 };
+    },
+    'sets a zero in format_specific': (d) => {
+        d.format_specific = { 'com.x': 0 };
+    },
+    'sets a black color': (d) => {
+        d.color = { r: 0, g: 0, b: 0, a: 0 };
+    },
     'sets leftMetricsKey': (d) => {
         d.leftMetricsKey = '=b';
     },

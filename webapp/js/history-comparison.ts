@@ -351,14 +351,9 @@ function settledValue(
     return edited.value;
 }
 
-/** Some numbers are stored with 32 bits, and a zero may be left out. */
-const isSameField = (left: unknown, right: unknown): boolean =>
-    isSame(left, right) ||
-    ((typeof left === 'number' || typeof right === 'number') &&
-        [left, right].every(
-            (value) => value === undefined || typeof value === 'number'
-        ) &&
-        Math.fround(Number(left ?? 0)) === Math.fround(Number(right ?? 0)));
+/** A guide’s angle is stored with 32 bits, and left out when it is zero. */
+const isSameAngle = (left: unknown, right: unknown): boolean =>
+    Math.fround(Number(left ?? 0)) === Math.fround(Number(right ?? 0));
 
 /** Whether two whole glyphs or drawings have the same in every field. */
 function isSameWhole(left: unknown, right: unknown): boolean {
@@ -368,7 +363,12 @@ function isSameWhole(left: unknown, right: unknown): boolean {
     );
     return [...new Set([...one.keys(), ...other.keys()])].every((name) => {
         const [a, b] = [one.get(name), other.get(name)];
-        return name.endsWith(IDS) ? !a || !b || a === b : isSameField(a, b);
+        if (name.endsWith(IDS)) return !a || !b || a === b;
+        // An empty list may not be stored.
+        if (name.endsWith('#')) return (a ?? 0) === (b ?? 0);
+        return (
+            isSame(a, b) || (name.endsWith('.pos.angle') && isSameAngle(a, b))
+        );
     });
 }
 

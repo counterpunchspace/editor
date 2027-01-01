@@ -529,7 +529,6 @@ type NodeMove = {
     axis?: 'x' | 'y';
     value: unknown;
 };
-/** History entries that write one part of a drawing, or one path. */
 /** The lists whose items a recorded path names by id, and edits by place. */
 const PLACED_LISTS = new Set(['anchors', 'guides']);
 
@@ -582,6 +581,7 @@ function placeBeforeEdits(
     return was;
 }
 
+/** History entries that write one part of a drawing, or one path. */
 type HistoryGroup = {
     /** The part’s or the entries’ own path. */
     path: EntryPath;
