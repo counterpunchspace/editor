@@ -166,7 +166,13 @@ function resolvePythonExecutable(): string {
     if (process.env.COUNTERPUNCH_PYTHON) {
         return process.env.COUNTERPUNCH_PYTHON;
     }
-    const venvPython = path.join(WORKSPACE_ROOT, '.venv', 'bin', 'python');
+    const venvPython = path.join(
+        WORKSPACE_ROOT,
+        '..',
+        '.venv',
+        'bin',
+        'python'
+    );
     if (fs.existsSync(venvPython)) {
         return venvPython;
     }

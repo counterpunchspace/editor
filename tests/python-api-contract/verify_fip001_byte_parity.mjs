@@ -215,7 +215,7 @@ const pyOutFile = path.join(tmpDir, 'py.ttf');
 fs.writeFileSync(fontFile, fontJson, 'utf8');
 
 // 1. Compile with standalone native CPython `counterpunch-py`
-const venvPython = path.join(workspaceRoot, '.venv/bin/python');
+const venvPython = path.join(workspaceRoot, '../.venv/bin/python');
 execFileSync(
     venvPython,
     [

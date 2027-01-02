@@ -21,7 +21,7 @@ import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '..');
 const WORKSPACE = path.resolve(ROOT, '..');
-const PYTHON = path.join(WORKSPACE, '.venv', 'bin', 'python');
+const PYTHON = path.join(WORKSPACE, '..', '.venv', 'bin', 'python');
 const Y = require(path.join(ROOT, 'webapp', 'node_modules', 'yjs'));
 
 const FIXTURE_DIR = path.join(ROOT, 'webapp', 'tests', 'fixtures', 'legacy-rooms');

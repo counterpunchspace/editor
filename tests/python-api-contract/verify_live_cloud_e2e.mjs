@@ -18,7 +18,7 @@ process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 const require = createRequire(import.meta.url);
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '..');
 const WORKSPACE = path.resolve(ROOT, '..');
-const PYTHON = path.join(WORKSPACE, '.venv', 'bin', 'python');
+const PYTHON = path.join(WORKSPACE, '..', '.venv', 'bin', 'python');
 const Y = require(path.join(ROOT, 'webapp', 'node_modules', 'yjs'));
 
 const DOCSET_PATH = path.join(
