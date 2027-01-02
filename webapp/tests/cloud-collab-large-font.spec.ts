@@ -48,12 +48,9 @@ const MINUTE = 60_000;
  */
 const GLYPH_COPIES = 3;
 const OUTLINE_COPIES = 9;
-/**
- * The second window’s computer is this much slower. With less, this font didn’t
- * block the page long enough to show the timeouts that kept fonts of 170 MiB
- * from connecting (CT-166).
- */
-const SLOWDOWN = Number(process.env.LARGE_FONT_SLOWDOWN || 12);
+/** `DB_NAME` of `cloud-durable-wal.ts`. */
+const WAL_STORE = 'counterpunch-cloud-outbox';
+const BLOCKED_MS = 3000;
 const FONT =
     process.env.CLOUD_COLLAB_LARGE_FONT === 'grown'
         ? grownFont()
@@ -230,12 +227,27 @@ test('a very large font saves, edits and opens again', async ({
 
         const second = await newWindow('second');
         // CLOUD_COLLAB_LARGE_FONT_PROFILE=1 shows where a slow opening goes.
-        const devtools = await second.context().newCDPSession(second);
-        await devtools.send('Emulation.setCPUThrottlingRate', {
-            rate: SLOWDOWN
-        });
+        // A slower computer is busy with the font for seconds just when it opens
+        // the store of unsent edits. Blocking the page there shows on every
+        // machine what once kept fonts of 170 MiB from connecting (CT-166).
+        await second.addInitScript(
+            ({ store, ms }) => {
+                const { open } = IDBFactory.prototype;
+                IDBFactory.prototype.open = function (name, version) {
+                    const request = open.call(this, name, version);
+                    if (name === store)
+                        queueMicrotask(() => {
+                            const end = performance.now() + ms;
+                            while (performance.now() < end);
+                            (window as any).__blockedOnOpen = true;
+                        });
+                    return request;
+                };
+            },
+            { store: WAL_STORE, ms: BLOCKED_MS }
+        );
         const profiler = process.env.CLOUD_COLLAB_LARGE_FONT_PROFILE
-            ? devtools
+            ? await second.context().newCDPSession(second)
             : null;
         await profiler?.send('Profiler.enable');
         await profiler?.send('Profiler.setSamplingInterval', {
@@ -267,6 +279,9 @@ test('a very large font saves, edits and opens again', async ({
             );
         }
         result.openRequests = sent;
+        expect(
+            await second.evaluate(() => (window as any).__blockedOnOpen)
+        ).toBe(true);
         expect(await glyphNames(second)).toEqual(glyphs);
         // A large font loads its glyphs as they are needed.
         await second.evaluate(async (glyph) => {
