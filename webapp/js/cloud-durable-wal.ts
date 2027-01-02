@@ -11,6 +11,8 @@ const DB_NAME = 'counterpunch-cloud-outbox';
 const STORE = 'pending-transactions';
 /** Schema without prepared/generation quarantine; one connection per WAL. */
 const DB_VERSION = 4;
+const DB_OPEN_TICK_MS = 100;
+const DB_OPEN_TICKS = 15;
 const FIRST_READABLE_DB_VERSION = 4;
 
 export type CloudWalState = 'applied' | 'sent' | 'acknowledged';
@@ -817,9 +819,19 @@ export class CloudDurableWal {
                 }
                 fn();
             };
-            timer = setTimeout(() => {
-                settle(() => reject(new Error('IndexedDB open timed out')));
-            }, 1500);
+            // Count only time in which the page could have taken the answer.
+            // Building a large font blocks it for seconds, and one timer over
+            // the whole wait ran out before the answer that was already there.
+            let ticksLeft = DB_OPEN_TICKS;
+            const tick = () => {
+                ticksLeft -= 1;
+                if (ticksLeft < 0) {
+                    settle(() => reject(new Error('IndexedDB open timed out')));
+                    return;
+                }
+                timer = setTimeout(tick, DB_OPEN_TICK_MS);
+            };
+            tick();
             request.onupgradeneeded = (event) => {
                 const db = request.result;
                 // Rows are unsent edits. Only the formats before version 4

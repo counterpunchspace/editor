@@ -818,3 +818,24 @@ test('CL-1: post-close acknowledgeMany deletes previously persisted IDB row even
     expect(await reloaded.load('asset-cl1-post-close')).toEqual([]);
     reloaded.close();
 });
+
+test('a page that is busy for longer than the open timeout still opens the database', async () => {
+    const original = global.indexedDB;
+    const db = { close: jest.fn() };
+    const request = { result: db };
+    global.indexedDB = { open: () => request };
+    try {
+        const wal = new CloudDurableWal();
+        const opened = wal._ensureDb();
+        // The page builds a large font.
+        const busyUntil = Date.now() + 1700;
+        while (Date.now() < busyUntil);
+        // After such a pause the page’s timers run first, then the answer.
+        const { setImmediate } = require('timers');
+        setImmediate(() => setImmediate(() => request.onsuccess()));
+        await expect(opened).resolves.toBe(db);
+        wal.close();
+    } finally {
+        global.indexedDB = original;
+    }
+});

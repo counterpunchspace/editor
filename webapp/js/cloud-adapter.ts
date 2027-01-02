@@ -485,6 +485,7 @@ export class CloudAdapter {
     private _browserOnlineHandler: (() => void) | null = null;
     private _visibilityHandler: (() => void) | null = null;
     private _livenessTimer: ReturnType<typeof setInterval> | null = null;
+    private _livenessRecheckTimer: ReturnType<typeof setTimeout> | null = null;
     private _reconnectAttemptCount = 0;
     private _outboundAckTimer: ReturnType<typeof setTimeout> | null = null;
     private _lastInboundMessageAt = 0;

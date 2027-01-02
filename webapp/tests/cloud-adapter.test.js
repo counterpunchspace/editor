@@ -3710,6 +3710,48 @@ describe('CloudAdapter durability failures', () => {
         }
     });
 
+    describe('liveness after the page was blocked', () => {
+        const connect = () => {
+            jest.useFakeTimers();
+            const adapter = new CloudAdapter({ assetId: 'asset-123' });
+            const reconnect = jest
+                .spyOn(adapter, '_scheduleReconnect')
+                .mockImplementation(() => {});
+            adapter._ws = { readyState: 1, send: jest.fn(), close: jest.fn() };
+            adapter._lastInboundMessageAt = Date.now();
+            adapter._startLiveness();
+            return { adapter, ws: adapter._ws, reconnect };
+        };
+        // Timers that were due during the pause run late, before any message.
+        const blockPageFor = (ms) => {
+            jest.setSystemTime(Date.now() + ms);
+            jest.advanceTimersByTime(10_000);
+        };
+        afterEach(() => jest.useRealTimers());
+
+        it('keeps a connection whose room answers after the pause', () => {
+            const { adapter, ws, reconnect } = connect();
+            blockPageFor(40_000);
+            expect(ws.send).toHaveBeenCalledWith('{"type":"ping"}');
+            adapter._lastInboundMessageAt = Date.now() + 1;
+            jest.advanceTimersByTime(9_000);
+            expect(reconnect).not.toHaveBeenCalled();
+            expect(adapter._ws).toBe(ws);
+            expect(adapter.getConnectionHealth().livenessTimeoutCount).toBe(0);
+            adapter.disconnect();
+        });
+
+        it('gives up a connection whose room stays silent after the pause', () => {
+            const { adapter, reconnect } = connect();
+            blockPageFor(40_000);
+            expect(reconnect).not.toHaveBeenCalled();
+            jest.advanceTimersByTime(6_000);
+            expect(reconnect).toHaveBeenCalledTimes(1);
+            expect(adapter.getConnectionHealth().livenessTimeoutCount).toBe(1);
+            adapter.disconnect();
+        });
+    });
+
     it('keeps the live socket when the room rejects a read-only write', () => {
         const statuses = [];
         const adapter = new CloudAdapter({

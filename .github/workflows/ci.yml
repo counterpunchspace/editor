@@ -624,9 +624,52 @@ jobs:
                   path: webapp/test-results
                   if-no-files-found: ignore
 
+    # Saves, edits and opens a font of about 50 MiB, which freezes the page for
+    # seconds at a time: timers that counted that time as silence once kept
+    # large fonts from connecting, and no small font showed it.
+    cloud-large-font:
+        name: cloud · large font
+        needs: cloud-collab-staging-deploy
+        runs-on: ubuntu-latest
+        timeout-minutes: 30
+        steps:
+            - name: Checkout editor
+              uses: actions/checkout@v4
+
+            - name: Set up Node.js
+              uses: actions/setup-node@v4
+              with:
+                  node-version: "24"
+
+            - name: Install editor webapp dependencies
+              run: npm install --prefix webapp
+
+            - name: Install Playwright Chromium
+              run: npx --prefix webapp playwright install --with-deps chromium
+
+            - name: Save, edit and open a large font on staging
+              working-directory: webapp
+              env:
+                  CLOUD_COLLAB_LARGE_FONT: grown
+                  CLOUD_COLLAB_E2E: "1"
+                  CLOUD_COLLAB_REMOTE: "1"
+                  CLOUD_E2E_EDITOR_URL: https://staging.editor.counterpunch.space
+                  CLOUD_COLLAB_WEBSITE_URL: https://staging.counterpunch.space
+                  CLOUD_COLLAB_ROOM_URL: https://staging.rooms.counterpunch.space
+                  E2E_OPERATOR_TOKEN: ${{ secrets.E2E_OPERATOR_TOKEN }}
+              run: npx playwright test --project=cloud-collab-large-font --reporter=list
+
+            - name: Upload the figures and Playwright traces
+              if: always()
+              uses: actions/upload-artifact@v4
+              with:
+                  name: cloud-large-font
+                  path: webapp/test-results
+                  if-no-files-found: ignore
+
     cloud-collab-staging-leftovers:
-        needs: [tested-build, cloud-collab-e2e, cloud-costs, cloud-sign-in-live]
-        if: always() && needs.tested-build.outputs.skip != 'true' && github.event_name != 'pull_request' && needs.cloud-collab-e2e.result != 'cancelled' && needs.cloud-costs.result != 'cancelled'
+        needs: [tested-build, cloud-collab-e2e, cloud-costs, cloud-large-font, cloud-sign-in-live]
+        if: always() && needs.tested-build.outputs.skip != 'true' && github.event_name != 'pull_request' && needs.cloud-collab-e2e.result != 'cancelled' && needs.cloud-costs.result != 'cancelled' && needs.cloud-large-font.result != 'cancelled'
         runs-on: ubuntu-latest
         steps:
             - name: Checkout editor
@@ -645,7 +688,7 @@ jobs:
 
     # Publishes the attestation only when every e2e shard passed and staging is clean.
     cloud-collab-e2e-result:
-        needs: [cloud-collab-e2e, cloud-costs, cloud-sign-in-live, cloud-collab-staging-leftovers]
+        needs: [cloud-collab-e2e, cloud-costs, cloud-large-font, cloud-sign-in-live, cloud-collab-staging-leftovers]
         runs-on: ubuntu-latest
         steps:
             - name: Download shard trio

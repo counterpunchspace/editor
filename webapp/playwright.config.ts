@@ -224,6 +224,7 @@ export default defineConfig({
                 '**/cloud-collab-fuzz.spec.ts',
                 '**/cloud-collab-fuzz-scale.spec.ts',
                 '**/cloud-collab-costs.spec.ts',
+                '**/cloud-collab-large-font.spec.ts',
                 // Profiles the local Workers through their inspector port, so
                 // it has nothing to measure on a deployed stack.
                 ...(process.env.CLOUD_COLLAB_REMOTE === '1'
@@ -263,6 +264,34 @@ export default defineConfig({
                       name: 'cloud-collab-costs',
                       testMatch: ['**/cloud-collab-costs.spec.ts'],
                       timeout: 3_000_000,
+                      retries: 0,
+                      use: {
+                          ...devices['Desktop Chrome'],
+                          launchOptions: {
+                              ...CLOUD_COLLAB_LAUNCH_BROWSER,
+                              args: [
+                                  '--enable-features=SharedArrayBuffer',
+                                  '--disable-extensions',
+                                  '--disable-background-networking',
+                                  '--disable-background-timer-throttling',
+                                  '--disable-renderer-backgrounding',
+                                  '--disable-sync',
+                                  '--no-default-browser-check',
+                                  '--no-first-run'
+                              ],
+                              chromiumSandbox: false
+                          },
+                          contextOptions: {}
+                      }
+                  }
+              ]
+            : []),
+        // One very large font: CLOUD_COLLAB_LARGE_FONT is its path, or “grown”.
+        ...(process.env.CLOUD_COLLAB_LARGE_FONT
+            ? [
+                  {
+                      name: 'cloud-collab-large-font',
+                      testMatch: ['**/cloud-collab-large-font.spec.ts'],
                       retries: 0,
                       use: {
                           ...devices['Desktop Chrome'],

@@ -292,6 +292,34 @@ describe('Mega-Round 16 sync, model & cascade preview fixes', () => {
             engine2.destroy();
         });
 
+        test('a font-core state for a loaded font does not read its parked glyphs again', () => {
+            const engine = new PatchSyncEngine('win-full-state-parked');
+            engine.initFromJson(makeMinimalFont());
+            expect(engine._parkGlyphDoc('glyph-A')).toBe(true);
+            const before = JSON.stringify(
+                engine.getDocView().glyphs.find((g) => g.id === 'glyph-A')
+            );
+
+            const coreClone = new Y.Doc();
+            Y.applyUpdate(coreClone, engine.encodeDocumentState('font-core'));
+            coreClone.getMap('font').set('upm', 2000);
+            const read = jest.spyOn(
+                engine,
+                '_readNormalizedGlyphSnapshotFromYDoc'
+            );
+            engine.applyFullState(Y.encodeStateAsUpdate(coreClone));
+
+            expect(engine.getDocView().upm).toBe(2000);
+            expect(read.mock.calls.map(([name]) => name)).not.toContain('A');
+            expect(engine.getGlyphShardState('glyph-A')?.kind).toBe('dormant');
+            expect(
+                JSON.stringify(
+                    engine.getDocView().glyphs.find((g) => g.id === 'glyph-A')
+                )
+            ).toBe(before);
+            engine.destroy();
+        });
+
         test('tombstoned dormant glyph is not preserved on font-core checkpoint', () => {
             const {
                 CORE_GLYPH_CATALOG_KEY

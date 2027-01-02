@@ -19968,6 +19968,12 @@ export class PatchSyncEngine {
     }
     private _applyFullState(state: YjsUpdate | readonly YjsUpdate[]): void {
         let applied = false;
+        // Font-core brings no outlines. Once the font is loaded, a parked
+        // glyph's model is current, and reading it again would wake every
+        // glyph of the font for a change of a few bytes.
+        const wasLoaded =
+            this._docView() !== null &&
+            this._stateLoadedDocumentIds.has(FONT_CORE_DOCUMENT_ID);
         this._pushApplyKind(ApplyKind.Remote);
         try {
             this._ensureDoc();
@@ -19990,7 +19996,8 @@ export class PatchSyncEngine {
             }
             this._stateLoadedDocumentIds.add(FONT_CORE_DOCUMENT_ID);
             this._rehydrateEntireFontJsonFromYDoc({
-                mergeExistingGlyphs: true
+                mergeExistingGlyphs: true,
+                preserveDormantExisting: wasLoaded
             });
             this._canonicalizeFullStateRawFontJson();
             this._onAfterSync?.();

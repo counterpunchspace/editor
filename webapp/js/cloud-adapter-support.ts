@@ -472,6 +472,10 @@ export const CLOUD_GLYPH_CATCH_UP_CONCURRENCY = 4;
 export const CLOUD_GLYPH_PUBLISH_CONCURRENCY = 6;
 export const CLOUD_PING_INTERVAL_MS = 10_000;
 export const CLOUD_LIVENESS_STALE_MS = 25_000;
+/** A ping timer this late means the page could not run, not a quiet room. */
+export const CLOUD_LIVENESS_LATE_TICK_MS = 15_000;
+/** How long the room has to answer after such a pause. */
+export const CLOUD_LIVENESS_RECHECK_MS = 5_000;
 /**
  * Must match the room worker's KEEPALIVE_PING_MESSAGE byte for byte. The room
  * answers this exact text while hibernated.

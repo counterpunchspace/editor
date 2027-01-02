@@ -6,6 +6,8 @@ import {
     AUTHENTICATION_TIMEOUT_MS,
     CLIENT_RECONNECT_CLOSE_CODE,
     CLOUD_KEEPALIVE_PING,
+    CLOUD_LIVENESS_LATE_TICK_MS,
+    CLOUD_LIVENESS_RECHECK_MS,
     CLOUD_LIVENESS_STALE_MS,
     CLOUD_PING_INTERVAL_MS,
     INITIAL_SYNC_MAX_WAIT_MS,
@@ -39,9 +41,11 @@ export interface CloudAdapterTimeoutHost {
         { transactionIds: string[]; sentAt: number }
     >;
     _livenessTimer: ReturnType<typeof setInterval> | null;
+    _livenessRecheckTimer: ReturnType<typeof setTimeout> | null;
     _livenessTimeoutCount: number;
     _startLiveness(): void;
     _stopLiveness(): void;
+    _recheckLivenessAfterFreeze(askedAt: number): void;
     _sendPing(): void;
     _checkLiveness(): void;
     _clearAuthenticationTimeout(): void;
@@ -409,9 +413,17 @@ export const cloudAdapterTimeoutMethods = {
         if (this._isStopped() || !this._ws) {
             return;
         }
+        let lastTickAt = Date.now();
         this._livenessTimer = setInterval(() => {
             if (this._isStopped()) {
                 this._stopLiveness();
+                return;
+            }
+            const now = Date.now();
+            const isLate = now - lastTickAt > CLOUD_LIVENESS_LATE_TICK_MS;
+            lastTickAt = now;
+            if (isLate) {
+                this._recheckLivenessAfterFreeze(now);
                 return;
             }
             this._checkLiveness();
@@ -426,6 +438,31 @@ export const cloudAdapterTimeoutMethods = {
             clearInterval(this._livenessTimer);
             this._livenessTimer = null;
         }
+        if (this._livenessRecheckTimer !== null) {
+            clearTimeout(this._livenessRecheckTimer);
+            this._livenessRecheckTimer = null;
+        }
+    },
+
+    /**
+     * The page was blocked (a large font being built) or its timers were held
+     * back, so silence says nothing about the connection: messages may be
+     * waiting, and no ping went out. Ask the room now and judge by its answer.
+     */
+    _recheckLivenessAfterFreeze(
+        this: CloudAdapterTimeoutHost,
+        askedAt: number
+    ): void {
+        if (this._livenessRecheckTimer !== null) return;
+        this._sendPing();
+        this._livenessRecheckTimer = setTimeout(() => {
+            // The page may have been blocked again: let an answer that is
+            // already waiting be read first.
+            this._livenessRecheckTimer = setTimeout(() => {
+                this._livenessRecheckTimer = null;
+                if (this._lastInboundMessageAt < askedAt) this._checkLiveness();
+            }, 250);
+        }, CLOUD_LIVENESS_RECHECK_MS);
     },
 
     _sendPing(this: CloudAdapterTimeoutHost): void {
