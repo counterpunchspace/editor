@@ -38,7 +38,7 @@ window.BUILD_HASH_FULL = process.env.BUILD_HASH_FULL || null;
 window.BUILD_HASH_SHORT = process.env.BUILD_HASH_SHORT || null;
 window.WORKTREE_NAME = '';
 
-// Load worktree config at runtime (set by worktree/create for parallel worktrees)
+// Load worktree config at runtime (only a worktree has one)
 fetch('worktree-config.json')
     .then((r) => r.json())
     .then((config) => {

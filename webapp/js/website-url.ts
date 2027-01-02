@@ -1,6 +1,9 @@
 const LOCAL_WEBSITE_OVERRIDE_PATTERN =
     /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]):\d+$/;
 
+// A worktree has a local website of its own (webapp/worktree-config.json).
+const LOCAL_WEBSITE_PORT = process.env.LOCAL_WEBSITE_PORT || '8788';
+
 export function resolveWebsiteURL(hostname?: string): string {
     const effectiveHostname = hostname ?? window.location.hostname;
 
@@ -22,7 +25,7 @@ export function resolveWebsiteURL(hostname?: string): string {
         ) {
             return override;
         }
-        return 'https://localhost:8788';
+        return `https://localhost:${LOCAL_WEBSITE_PORT}`;
     }
 
     if (effectiveHostname === 'preview.editor.counterpunch.space') {

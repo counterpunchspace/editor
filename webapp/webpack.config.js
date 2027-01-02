@@ -166,19 +166,20 @@ const packageJson = JSON.parse(
 const EDITOR_VERSION =
     process.env.EDITOR_VERSION || packageJson.version + '-dev';
 
-// Read dev server port from worktree-config.json (always present, set by
-// worktree/create or defaults to 8000 in the main checkout).
+// A worktree has worktree-config.json, with the ports of its own editor and
+// website dev servers. The main checkout has none and uses the defaults.
 const WORKTREE_CONFIG_PATH = path.join(__dirname, 'worktree-config.json');
 let worktreeConfig;
 try {
     worktreeConfig = JSON.parse(fs.readFileSync(WORKTREE_CONFIG_PATH, 'utf8'));
-} catch (_e) {
-    console.error(
-        `[Worktree] Missing or invalid ${WORKTREE_CONFIG_PATH}, defaulting to 8000`
-    );
-    worktreeConfig = { port: 8000 };
+} catch (error) {
+    if (error.code !== 'ENOENT') {
+        throw error;
+    }
+    worktreeConfig = {};
 }
-const DEV_PORT = worktreeConfig.port;
+const DEV_PORT = worktreeConfig.port ?? 8000;
+const LOCAL_WEBSITE_PORT = String(worktreeConfig.websitePort ?? 8788);
 const LOCAL_HTTPS_CERTIFICATE_DIRECTORY = path.join(__dirname, '.local-certs');
 const LOCAL_HTTPS_CERTIFICATE_PATH = path.join(
     LOCAL_HTTPS_CERTIFICATE_DIRECTORY,
@@ -330,7 +331,8 @@ module.exports = {
         new webpack.DefinePlugin({
             'process.env.EDITOR_VERSION': JSON.stringify(EDITOR_VERSION),
             'process.env.BUILD_HASH_FULL': JSON.stringify(BUILD_HASH_FULL),
-            'process.env.BUILD_HASH_SHORT': JSON.stringify(BUILD_HASH_SHORT)
+            'process.env.BUILD_HASH_SHORT': JSON.stringify(BUILD_HASH_SHORT),
+            'process.env.LOCAL_WEBSITE_PORT': JSON.stringify(LOCAL_WEBSITE_PORT)
         }),
         new CopyWebpackPlugin({
             patterns: [
