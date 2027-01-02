@@ -28,7 +28,7 @@ for arg in "$@"; do
 done
 
 REPOS=(
-    "collab:$WORKSPACE/collab/collab"
+    "collab:$WORKSPACE/collab"
     "website:$WORKSPACE/website"
     "editor:$EDITOR_DIR"
 )

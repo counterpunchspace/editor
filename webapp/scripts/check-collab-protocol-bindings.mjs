@@ -16,7 +16,7 @@ const editorRoot = path.resolve(here, '../..');
 const workspaceRoot = path.resolve(editorRoot, '..');
 // CI checks the collab repo out elsewhere and passes its root here.
 const collabRoot =
-    process.env.COLLAB_ROOT || path.join(workspaceRoot, 'collab/collab');
+    process.env.COLLAB_ROOT || path.join(workspaceRoot, 'collab');
 const checkBindings = path.join(
     collabRoot,
     'packages/protocol/scripts/check-bindings.mjs'
@@ -100,7 +100,7 @@ fs.rmSync(tmpRoot, { recursive: true, force: true });
 
 if (failed) {
     console.error(
-        'Re-run: COLLAB_PROTOCOL_EDITOR_OUT=webapp/js/generated COLLAB_PROTOCOL_WEBSITE_OUT=/tmp/… node ../collab/collab/packages/protocol/scripts/check-bindings.mjs'
+        'Re-run: COLLAB_PROTOCOL_EDITOR_OUT=webapp/js/generated COLLAB_PROTOCOL_WEBSITE_OUT=/tmp/… node ../collab/packages/protocol/scripts/check-bindings.mjs'
     );
     process.exit(1);
 }

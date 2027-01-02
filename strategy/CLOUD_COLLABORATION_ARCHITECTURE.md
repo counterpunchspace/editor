@@ -1457,7 +1457,7 @@ Checked-in coverage (not a second spec):
 
 | Theme | Where |
 | --- | --- |
-| Ingress / reconnect / `appliedLogId` / `tail_full` / slow peer / hibernation mid-chunk / duplicate tx ids / validator never ACK | `collab/collab/workers/room/test/font-room-do.test.js`, `workers/room/test/index.test.js` |
+| Ingress / reconnect / `appliedLogId` / `tail_full` / slow peer / hibernation mid-chunk / duplicate tx ids / validator never ACK | `collab/workers/room/test/font-room-do.test.js`, `workers/room/test/index.test.js` |
 | No Yjs in the room DO | `FontRoomDO source does not import yjs` |
 | Hostile / oversize Yjs pre-ACK | `validator/test`, `validator failure never journals or ACKs` |
 | Pinned compact, malformed/incomplete tail, digest mismatch, CAS 409, mutation-history abort, 413 fat-compactor | `workers/compactor/test/index.test.js`; promote dirty recount + crash-before-`current.json` in FontRoomDO tests |
@@ -1467,7 +1467,7 @@ Checked-in coverage (not a second spec):
 | 256 KiB packet / 5 MiB shard reject + rollback (`settings.ts`) | `webapp/tests/collab-submit-limits.test.js`, `webapp/tests/settings.test.js` |
 | Schema migration epoch, immutable manifests, rollback-by-revision | `website/test/cloud-schema-migration.test.js` |
 | Catalog generation tombstones, published core/deps hydrate pair | `webapp/tests/cloud-glyph-catalog.test.js` |
-| Seed-only live writes during migration | `collab/collab/workers/room/test/font-room-do.test.js` |
+| Seed-only live writes during migration | `collab/workers/room/test/font-room-do.test.js` |
 | Transfer progress + seed cancel discards landed shards | `webapp/tests/transfer-progress.test.js`, `webapp/tests/cancellable-shard-transfer.test.js`, `workers/room/test/index.test.js` pack discard, `website/test/cloud-asset-lifecycle.test.js` |
 
 Local `npm run dev` in the collab repo starts room + compactor + validator

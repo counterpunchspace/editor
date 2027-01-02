@@ -158,11 +158,9 @@ export function resolveCollabRoot() {
         return path.resolve(process.env.COLLAB_ROOT);
     }
     const siblings = [
-        path.resolve(editorRoot, '..', 'collab', 'collab'),
         path.resolve(editorRoot, '..', 'collab'),
-        path.resolve(editorRoot, '_cloud_e2e', 'collab', 'collab'),
         path.resolve(editorRoot, '_cloud_e2e', 'collab'),
-        path.resolve(webappRoot, '..', '..', 'collab', 'collab')
+        path.resolve(webappRoot, '..', '..', 'collab')
     ];
     return siblings.find((candidate) =>
         fs.existsSync(path.join(candidate, 'workers', 'room', 'wrangler.toml'))

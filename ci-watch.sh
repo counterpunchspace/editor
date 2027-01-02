@@ -66,7 +66,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 if [ "${#ARGS[@]}" -eq 0 ]; then
-    ARGS=("$WORKSPACE/collab/collab" "$WORKSPACE/website" "$EDITOR_DIR")
+    ARGS=("$WORKSPACE/collab" "$WORKSPACE/website" "$EDITOR_DIR")
 fi
 
 DIRS=(); LABELS=(); REPOS=(); SHAS=(); MSGS=()

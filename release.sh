@@ -83,7 +83,7 @@ HANDBOOK_API_FILE="documentation/python/06-python-api.md"
 
 # Same checks as push.sh, but nothing may be left to push in the siblings:
 # the release ships the website and collab commits the preview shipped.
-for entry in "editor:$EDITOR_DIR" "website:$WORKSPACE/website" "collab:$WORKSPACE/collab/collab"; do
+for entry in "editor:$EDITOR_DIR" "website:$WORKSPACE/website" "collab:$WORKSPACE/collab"; do
     name="${entry%%:*}"
     dir="${entry#*:}"
     branch=$(git -C "$dir" rev-parse --abbrev-ref HEAD)
