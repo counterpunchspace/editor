@@ -1,6 +1,6 @@
 # Counterpunch Editor — Agent Guide
 
-Browser font editor: TypeScript webapp in `webapp/`, Rust fontc/babelfont compiled to WASM in `babelfont-fontc-build/`, Pyodide scripting, Python plugin wheels. Sibling repos, hosts and the release trio are described in the workspace `../AGENTS.md`.
+Browser font editor: TypeScript webapp in `webapp/`, Rust fontc/babelfont compiled to WASM in `babelfont-fontc-build/`, Pyodide scripting, Python plugin wheels. Sibling repos, hosts and the release trio are described in the workspace `../../AGENTS.md`.
 
 ## Authorities
 
@@ -33,7 +33,7 @@ Before reporting a change as done, and before any commit the user asks for, summ
 
 ## Terminology: stations and drawings
 
-The editor uses the type design terms pinned in the workspace `../AGENTS.md` (“Type design terms”): **station** (was master), **drawing** (was a glyph’s layer), **free drawing** (was intermediate or brace layer), **background drawing**, **variation**, **instance**, **location**, and **layer** only for color-font layers. Use them in new code, identifiers, UI, docs, tests and the Python API. Never add the old names back as aliases.
+The editor uses the type design terms pinned in the workspace `../../AGENTS.md` (“Type design terms”): **station** (was master), **drawing** (was a glyph’s layer), **free drawing** (was intermediate or brace layer), **background drawing**, **variation**, **instance**, **location**, and **layer** only for color-font layers. Use them in new code, identifiers, UI, docs, tests and the Python API. Never add the old names back as aliases.
 
 The rename stops at Babelfont and at every format or wire boundary. These keep the old names, because files, rooms, plugins or another repo read them:
 
