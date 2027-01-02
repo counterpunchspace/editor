@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from counterpunch_latin.anchor_definitions import DEFINED_ANCHOR_NAMES
 from counterpunch_latin.composition import LatinCompositionProvider
 
-CORPUS = ROOT / "gfsources" / "results" / "qa_corpus.json"
+CORPUS = ROOT.parent / "gfsources" / "results" / "qa_corpus.json"
 GLYPH_DATA = ROOT / "editor" / "webapp" / "data" / "glyph-data.json.gz"
 OUTPUT = (
     Path(__file__).resolve().parents[1]

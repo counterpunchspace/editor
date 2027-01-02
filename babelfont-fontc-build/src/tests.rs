@@ -5659,7 +5659,8 @@ fn fast_ttf_patch_works_on_truculenta_and_fustat_h_nudge() {
         ),
         (
             "Truculenta",
-            PathBuf::from("/Users/yanone/Code/Counterpunch/gfsources/sources/ofl/truculenta/sources/Truculenta.glyphs"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../gfsources/sources/ofl/truculenta/sources/Truculenta.glyphs"),
         ),
     ] {
         if !path.exists() {

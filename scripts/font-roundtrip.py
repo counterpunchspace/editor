@@ -21,7 +21,7 @@ What is known to differ, with the reason, is in `font-roundtrip-known.json`.
 An entry for a loss names its `sources`, so that it can't hide another one.
 Anything else fails the run. The default sample is `font-roundtrip-sample.txt`;
 a line can end in ` | ` and the only cases to check. Its paths are relative to the root, a download of the Google Fonts sources
-(`GF_SOURCES`, else `../gfsources/sources`).
+(`GF_SOURCES`, else `../../gfsources/sources`).
 """
 import argparse
 import collections
@@ -625,7 +625,7 @@ def main():
         return save_child(*sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("paths", nargs="*")
-    parser.add_argument("--root", default=os.environ.get("GF_SOURCES", REPO.parent / "gfsources" / "sources"))
+    parser.add_argument("--root", default=os.environ.get("GF_SOURCES", REPO.parent.parent / "gfsources" / "sources"))
     parser.add_argument("--sample", default=HERE / "font-roundtrip-sample.txt")
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--cases", default="save,font,glyph,convert")

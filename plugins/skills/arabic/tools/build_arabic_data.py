@@ -39,7 +39,7 @@ if str(ARABIC_PKG) not in sys.path:
     sys.path.insert(0, str(ARABIC_PKG))
 from counterpunch_arabic.connections import CONNECTIONS, set_id  # noqa: E402
 FUSTAT = (
-    EDITOR.parent
+    EDITOR.parent.parent
     / "gfsources"
     / "babelfont"
     / "ofl"

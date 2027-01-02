@@ -12,7 +12,7 @@ as authority.
 
 ## Opportunity
 
-The sibling tree `../gfsources/babelfont` holds ~1800 Google Fonts sources
+The sibling tree `../../gfsources/babelfont` holds ~1800 Google Fonts sources
 converted to `.babelfont`. That corpus supports two models and several jobs:
 
 1. **Font engineering QA** (tables, not a net). For each glyph, say whether a
@@ -204,7 +204,7 @@ worker with WebGPU or WASM SIMD — not the fontc worker, not the main thread.
 
 ## Shared mill (needed before any job is real)
 
-A sibling project (recommended: `../font-ml/`) reads `../gfsources/babelfont`
+A sibling project (recommended: `../font-ml/`) reads `../../gfsources/babelfont`
 and writes compact shards. The editor never parses 1800 full JSON fonts at
 train or run time.
 
@@ -397,7 +397,7 @@ Wilson’s lower bound on `k/n` will not.
 ### Identity (locked)
 
 Same function on extract and at runtime. Implemented in
-`../gfsources/scripts/extract-qa-glyphs.py`; the editor must port it
+`../../gfsources/scripts/extract-qa-glyphs.py`; the editor must port it
 verbatim.
 
 1. Glyph name `N`. If `N` starts with `.`, the root is `N` and there is no
@@ -472,11 +472,11 @@ anchors         list of anchor names
 Command:
 
 ```text
-python3 ../gfsources/scripts/extract-qa-glyphs.py
-python3 ../gfsources/scripts/extract-qa-glyphs.py --family ofl/worksans
+python3 ../../gfsources/scripts/extract-qa-glyphs.py
+python3 ../../gfsources/scripts/extract-qa-glyphs.py --family ofl/worksans
 ```
 
-Default out: `../gfsources/results/qa_glyphs.jsonl`. Static sources are
+Default out: `../../gfsources/results/qa_glyphs.jsonl`. Static sources are
 included (QA does not need axes).
 
 ### Corpus table (aggregated asset)
@@ -596,8 +596,8 @@ Offline, against the aggregated table, no UI:
 
 ### Build sequence
 
-1. **Extractor** — done: `../gfsources/scripts/extract-qa-glyphs.py`.
-2. **Full-corpus JSONL** — run the extractor over `../gfsources/babelfont`
+1. **Extractor** — done: `../../gfsources/scripts/extract-qa-glyphs.py`.
+2. **Full-corpus JSONL** — run the extractor over `../../gfsources/babelfont`
    (needs unsandboxed access to that tree).
 3. **Aggregator** — new script: JSONL → compact `qa_corpus.json` keyed by
    identity (`n`, per-component `k`, per-anchor `k`).
@@ -823,7 +823,7 @@ Auto QA is independent of the deformer and goes first:
 
 ## References inside this repo
 
-- Corpus: `../gfsources/babelfont`, mill notes in `../gfsources/README.md`
+- Corpus: `../../gfsources/babelfont`, mill notes in `../../gfsources/README.md`
   (compact node expansion already exists in gfsources sizing scripts).
 - Cubic model: `webapp/js/babelfont-model.ts` (paths, nodes, drawings,
   stations, axes).
