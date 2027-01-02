@@ -5,8 +5,8 @@
  *
  * Run with CLOUD_COLLAB_LARGE_FONT=<path of a font source file> and
  * `--project=cloud-collab-large-font`. CI runs it on staging with
- * CLOUD_COLLAB_LARGE_FONT=grown, a font of about 50 MiB made of many copies of
- * the Latin skill’s glyphs. The size limit of the whole font is left out in
+ * CLOUD_COLLAB_LARGE_FONT=grown, a font of about 45 MiB made of copies of the
+ * Latin skill’s outlines. The size limit of the whole font is left out in
  * this window, so that the test shows what happens beyond it; the limit per
  * room stays.
  */
@@ -42,11 +42,21 @@ import {
 } from './helpers/cloud-collab-e2e';
 
 const MINUTE = 60_000;
-/** About 50 MiB in the cloud, in fewer glyphs than are loaded on demand. */
-const GROWN_COPIES = 27;
+/**
+ * About 45 MiB in the cloud. What a run costs depends on the number of glyphs,
+ * so the size comes from heavy glyphs (`OUTLINE_COPIES`), not from many.
+ */
+const GLYPH_COPIES = 3;
+const OUTLINE_COPIES = 9;
+/**
+ * The second window’s computer is this much slower. With less, this font didn’t
+ * block the page long enough to show the timeouts that kept fonts of 170 MiB
+ * from connecting (CT-166).
+ */
+const SLOWDOWN = Number(process.env.LARGE_FONT_SLOWDOWN || 12);
 const FONT =
     process.env.CLOUD_COLLAB_LARGE_FONT === 'grown'
-        ? grownFont(GROWN_COPIES)
+        ? grownFont()
         : process.env.CLOUD_COLLAB_LARGE_FONT || '';
 const WAIT = Number(process.env.LARGE_FONT_WAIT_MINUTES || 20) * MINUTE;
 const PIECE = 8 * 2 ** 20;
@@ -61,6 +71,7 @@ test('a very large font saves, edits and opens again', async ({
     const email = `e2e-${runId}@counterpunch.test`;
     const name = `${runId}${path.extname(FONT)}`;
     const result: Record<string, unknown> = {
+        from: new Date().toISOString(),
         font: path.basename(FONT),
         fileMiB: mib(fs.statSync(FONT).size)
     };
@@ -140,26 +151,25 @@ test('a very large font saves, edits and opens again', async ({
         await page.goto(CLOUD_TEST_FONT_URL);
         await waitForCanvasReady(page);
         // In pieces: Playwright’s connection breaks on one answer of this size.
+        // Not as a request: the deployed editor’s service worker answers those.
         const size = fs.statSync(FONT).size;
-        await page.route('**/__large-font__/*', async (route) => {
-            const start = Number(route.request().url().split('/').pop());
+        await page.exposeFunction('largeFontPiece', (start: number) => {
             const piece = Buffer.alloc(Math.min(PIECE, size - start));
             const file = fs.openSync(FONT, 'r');
             fs.readSync(file, piece, 0, piece.length, start);
             fs.closeSync(file);
-            await route.fulfill({
-                body: piece,
-                contentType: 'application/octet-stream',
-                headers: { 'Cross-Origin-Resource-Policy': 'same-origin' }
-            });
+            return piece.toString('base64');
         });
         await timed('openFile', async () => {
             await page.evaluate(
                 async ({ to, size, piece }) => {
                     const bytes = new Uint8Array(size);
                     for (let at = 0; at < size; at += piece) {
-                        const part = await fetch(`/__large-font__/${at}`);
-                        bytes.set(new Uint8Array(await part.arrayBuffer()), at);
+                        const part = atob(
+                            await (window as any).largeFontPiece(at)
+                        );
+                        for (let i = 0; i < part.length; i += 1)
+                            bytes[at + i] = part.charCodeAt(i);
                     }
                     await (window as any).pluginRegistry
                         .get('memory')
@@ -199,6 +209,7 @@ test('a very large font saves, edits and opens again', async ({
             return id;
         });
         result.saveRequests = sent;
+        result.assetId = assetId;
         const glyphs = await glyphNames(page);
         result.glyphs = glyphs.length;
         expect(glyphs.length).toBeGreaterThan(1000);
@@ -219,8 +230,12 @@ test('a very large font saves, edits and opens again', async ({
 
         const second = await newWindow('second');
         // CLOUD_COLLAB_LARGE_FONT_PROFILE=1 shows where a slow opening goes.
+        const devtools = await second.context().newCDPSession(second);
+        await devtools.send('Emulation.setCPUThrottlingRate', {
+            rate: SLOWDOWN
+        });
         const profiler = process.env.CLOUD_COLLAB_LARGE_FONT_PROFILE
-            ? await second.context().newCDPSession(second)
+            ? devtools
             : null;
         await profiler?.send('Profiler.enable');
         await profiler?.send('Profiler.setSamplingInterval', {
@@ -279,18 +294,25 @@ test('a very large font saves, edits and opens again', async ({
             label,
             list.slice(0, 5)
         ]);
-        console.log(`[large-font] ${JSON.stringify(result)}`);
-        fs.mkdirSync('test-results', { recursive: true });
-        fs.writeFileSync(
-            'test-results/cloud-large-font-sockets.json',
-            JSON.stringify(Object.fromEntries(sockets), null, 1)
-        );
-        fs.appendFileSync(
-            'test-results/cloud-large-font.jsonl',
-            `${JSON.stringify(result)}\n`
-        );
         for (const context of browser.contexts()) await context.close();
-        await timed('delete', () => cleanupCloudCollabUsers(request, [email]));
+        try {
+            await timed('delete', () =>
+                cleanupCloudCollabUsers(request, [email])
+            );
+        } finally {
+            // What Cloudflare billed can be looked up with these two times.
+            result.to = new Date().toISOString();
+            console.log(`[large-font] ${JSON.stringify(result)}`);
+            fs.mkdirSync('test-results', { recursive: true });
+            fs.writeFileSync(
+                'test-results/cloud-large-font-sockets.json',
+                JSON.stringify(Object.fromEntries(sockets), null, 1)
+            );
+            fs.appendFileSync(
+                'test-results/cloud-large-font.jsonl',
+                `${JSON.stringify(result)}\n`
+            );
+        }
     }
 });
 
@@ -325,8 +347,8 @@ function openingState() {
     };
 }
 
-/** A font file with `copies` of every outline of the Latin skill. */
-function grownFont(copies: number): string {
+/** The Latin skill’s font with more glyphs and many more outlines in each. */
+function grownFont(): string {
     const font = JSON.parse(
         fs.readFileSync(
             path.resolve(
@@ -336,21 +358,24 @@ function grownFont(copies: number): string {
             'utf8'
         )
     );
-    const original = JSON.stringify(
-        font.glyphs.filter((glyph: any) =>
-            glyph.layers?.some((drawing: any) =>
-                drawing.shapes?.some((shape: any) => shape.nodes)
-            )
+    const drawn = font.glyphs.filter((glyph: any) =>
+        glyph.layers?.some((drawing: any) =>
+            drawing.shapes?.some((shape: any) => shape.nodes)
         )
     );
-    for (let copy = 1; copy < copies; copy += 1) {
+    for (const glyph of drawn)
+        for (const drawing of glyph.layers)
+            drawing.shapes = Array.from(
+                { length: OUTLINE_COPIES },
+                () => drawing.shapes
+            ).flat();
+    const original = JSON.stringify(drawn);
+    for (let copy = 1; copy < GLYPH_COPIES; copy += 1) {
         for (const glyph of JSON.parse(original)) {
             glyph.name += `.copy${copy}`;
             glyph.codepoints = [];
             delete glyph.id;
-            for (const drawing of glyph.layers ?? []) {
-                drawing.id += `.copy${copy}`;
-            }
+            for (const drawing of glyph.layers) drawing.id += `.copy${copy}`;
             font.glyphs.push(glyph);
         }
     }

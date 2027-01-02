@@ -624,7 +624,7 @@ jobs:
                   path: webapp/test-results
                   if-no-files-found: ignore
 
-    # Saves, edits and opens a font of about 50 MiB, which freezes the page for
+    # Saves, edits and opens a font of about 45 MiB, which freezes the page for
     # seconds at a time: timers that counted that time as silence once kept
     # large fonts from connecting, and no small font showed it.
     cloud-large-font:
