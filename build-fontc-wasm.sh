@@ -65,20 +65,40 @@ LOCAL_BABELFONT="${LOCAL_BABELFONT:-$WORKSPACE_DIR/babelfont-rs/babelfont}"
 LOCAL_NORAD="$WORKSPACE_DIR/norad"
 LOCAL_GLYPHSLIB="$WORKSPACE_DIR/glyphslib-rs"
 LOCAL_PATCHES=""
+
+# CI builds the pins, so say when a local checkout is not the same code.
+# Usage: warn_unless_pinned <checkout> <repo name> <Cargo.toml with the pin>
+warn_unless_pinned() {
+    local pin head
+    pin="$(sed -n "s|.*github.com/yanone/$2\".*rev = \"\([0-9a-f]*\)\".*|\1|p" "$3" 2>/dev/null | head -n 1)"
+    head="$(git -C "$1" rev-parse HEAD 2>/dev/null || true)"
+    if [ -z "$pin" ] || [ -z "$head" ]; then
+        echo "⚠️  Could not compare local $2 with its pin in $3"
+    elif [ "$head" != "$pin" ]; then
+        echo "⚠️  Local $2 is at ${head:0:8}, but CI builds the pin ${pin:0:8}"
+    fi
+    if [ -n "$(git -C "$1" status --porcelain 2>/dev/null)" ]; then
+        echo "⚠️  Local $2 has uncommitted changes that CI does not build"
+    fi
+}
+
 if [ -d "$LOCAL_BABELFONT" ]; then
     echo "✓ Using local babelfont-rs: $LOCAL_BABELFONT"
+    warn_unless_pinned "$LOCAL_BABELFONT" "babelfont-rs" "$WASM_DIR/Cargo.toml"
     LOCAL_PATCHES+="[patch.\"https://github.com/yanone/babelfont-rs\"]
 babelfont = { path = \"$LOCAL_BABELFONT\" }
 "
 fi
 if [ -d "$LOCAL_NORAD" ]; then
     echo "✓ Using local norad: $LOCAL_NORAD"
+    warn_unless_pinned "$LOCAL_NORAD" "norad" "$LOCAL_BABELFONT/Cargo.toml"
     LOCAL_PATCHES+="[patch.\"https://github.com/yanone/norad\"]
 norad = { path = \"$LOCAL_NORAD\" }
 "
 fi
 if [ -d "$LOCAL_GLYPHSLIB/glyphslib" ]; then
     echo "✓ Using local glyphslib-rs: $LOCAL_GLYPHSLIB"
+    warn_unless_pinned "$LOCAL_GLYPHSLIB" "glyphslib-rs" "$LOCAL_BABELFONT/Cargo.toml"
     LOCAL_PATCHES+="[patch.\"https://github.com/yanone/glyphslib-rs\"]
 glyphslib = { path = \"$LOCAL_GLYPHSLIB/glyphslib\" }
 openstep-plist = { path = \"$LOCAL_GLYPHSLIB/openstep-plist\" }
